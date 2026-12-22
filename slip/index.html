@@ -151,7 +151,7 @@ const PHYS = {
   groundRestY: 1.0,            // Pivot height when the craft's belly rests on the roof (y=0)
   groundFriction: 1.6,         // 1/s: horizontal drag while touching the roof
   groundAlignRate: 2.0,        // 1/s: sparrow leveling rate near the roof
-  turnRate: Math.PI,           // rad/s: sparrow turns toward the camera heading in air (180 degrees/s)
+  turnRate: Math.PI/4,         // rad/s: yaw-only chase of the camera heading in air (45 degrees/s, slow so a slipstream attitude survives)
   mouseMaxPitch: 1.2           // rad: camera look up/down clamp (~69 degrees)
 
 };
@@ -510,8 +510,9 @@ function triggerDodge(side){
   lastDodgeTime = now;
 
   const q = orientation.clone();
-  const right = new THREE.Vector3(1,0,0).applyQuaternion(q).normalize();
-  const dir = (side === 'right') ? right : right.clone().negate();
+  // Local +X is the sparrow's visual left side (the model is rotated onto it), so left = +X
+  const sideAxis = new THREE.Vector3(1,0,0).applyQuaternion(q).normalize();
+  const dir = (side === 'left') ? sideAxis : sideAxis.negate();
   vel.add(dir.multiplyScalar(DODGE_IMPULSE));
 }
 const UP_AXIS = new THREE.Vector3(0, 1, 0);
@@ -638,10 +639,16 @@ function animate(){
     window.sparrowFollowOrientation.slerp(levelHeading, alignStep(PHYS.groundAlignRate));
     orientation.copy(window.sparrowFollowOrientation);
   } else {
-    // IN AIR: turn toward the full camera heading (yaw + pitch) at a constant angular rate
-    const angle = orientation.angleTo(window.gimbalOrientation);
-    if(angle > 1e-4){
-      orientation.slerp(window.gimbalOrientation, Math.min(1, (PHYS.turnRate * dt) / angle));
+    // IN AIR: yaw toward the camera heading only, at a slow fixed rate. A world-Y rotation leaves
+    // pitch and roll untouched, so a slipstream attitude survives until you dodge.
+    const gEuler = new THREE.Euler().setFromQuaternion(window.gimbalOrientation, 'YXZ');
+    const fwdNow = new THREE.Vector3(0,0,1).applyQuaternion(orientation);
+    let dYaw = gEuler.y - Math.atan2(fwdNow.x, fwdNow.z);
+    dYaw = Math.atan2(Math.sin(dYaw), Math.cos(dYaw));   // wrap to [-PI, PI]
+    const maxStep = PHYS.turnRate * dt;
+    if(Math.abs(dYaw) > 1e-4){
+      const step = Math.max(-maxStep, Math.min(maxStep, dYaw));
+      orientation.premultiply(new THREE.Quaternion().setFromAxisAngle(UP_AXIS, step));
     }
   }
 
