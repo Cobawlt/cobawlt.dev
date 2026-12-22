@@ -131,9 +131,9 @@ let angularVelocityZ = 0; // Tracks the "spin" momentum for dodges
 // All tunable parameters for flight physics, control responsiveness, and stabilization
 const PHYS = {
   boostAccel: 100.0,           // Right-click boost acceleration (forward)
-  dodgeImpulse: 30.0,          // Q/E dodge impulse magnitude (m/s along the sparrow's local side axis)
-  gravity: 24,                 // Downward acceleration (world units/sec²)
-  upThrust: 46.0,              // Space key upward thrust (keeps the same climb rate at the heavier gravity)
+  dodgeImpulse: 22.0,          // Q/E dodge impulse magnitude (m/s along the sparrow's local side axis)
+  gravity: 14,                 // Downward acceleration (world units/sec²)
+  upThrust: 36.0,              // Space key upward thrust
   horizAccel: 42.0,            // WASD horizontal acceleration (when destabilizers OFF)
   airDrag: 10.0,               // Air resistance damping factor
   maxSpeed: 200.0,             // Speed limiter cap
@@ -151,11 +151,11 @@ const PHYS = {
   camToSparrowSlerp: 1.5,      // Sparrow aims to camera when free-cam active
   shiftGracePeriod: 0.15,      // Grace period in seconds before destabilizers turn off
   angVelDecay: 1.5,            // 1/s: coast-down of rotation when destabilizers are off (~0.67 s time constant)
-  tiltStart: 0.18,             // fraction of full spin rate applied on the press frame
+  tiltStart: 0.30,             // fraction of full spin rate applied on the press frame
   tiltRamp: 0.40,              // seconds of hold to reach full spin rate
   groundFriction: 1.6,         // 1/s: repulsor drag, scaled by how deep the craft sits in the hover band
   hoverBand: 1.0,              // units: ground-effect repulsor reach above the roof
-  hoverLift: 34.0,             // units/s^2: max repulsor lift at zero clearance (must exceed gravity; rest hover = hoverBand*(1-g/hoverLift) ~ 0.3)
+  hoverLift: 20.0,             // units/s^2: max repulsor lift at zero clearance (must exceed gravity; rest hover = hoverBand*(1-g/hoverLift) ~ 0.3)
   groundAlignRate: 2.0,        // 1/s: sparrow heading chase rate, same on the ground and in the air
   mouseMaxPitch: 1.2           // rad: camera look up/down clamp (~69 degrees)
 
@@ -509,7 +509,9 @@ function triggerDodge(side){
   // Local +X is the sparrow's visual left side (the model is rotated onto it), so left = +X
   const sideAxis = new THREE.Vector3(1,0,0).applyQuaternion(q).normalize();
   const dir = (side === 'left') ? sideAxis : sideAxis.negate();
-  vel.add(dir.multiplyScalar(DODGE_IMPULSE));
+  const impulse = dir.multiplyScalar(DODGE_IMPULSE);
+  vel.add(impulse);
+  pendingImpulse.add(impulse);
 }
 const UP_AXIS = new THREE.Vector3(0, 1, 0);
 
@@ -602,8 +604,8 @@ const forceQuats = [new THREE.Vector3(1,0,0), new THREE.Vector3(-1,0,0), new THR
                     new THREE.Vector3(0,-1,0), new THREE.Vector3(0,0,1), new THREE.Vector3(0,0,-1)]
   .map(d => new THREE.Quaternion().setFromUnitVectors(FORCE_UP, d));
 let debugOn = false;
-const netAccel = new THREE.Vector3();
-const lastFrameVel = vel.clone();
+const appliedForce = new THREE.Vector3();   // sum of commanded forces (thrust, gravity, hover, impulses), drag excluded
+const pendingImpulse = new THREE.Vector3(); // dodge impulses fired between frames
 const debugBtn = document.getElementById('debugToggle');
 debugBtn.addEventListener('click', ()=>{
   debugOn = !debugOn;
@@ -742,10 +744,12 @@ function animate(){
   const localForward = new THREE.Vector3(0,0,1).applyQuaternion(orientation).normalize();
   const localRight = new THREE.Vector3(1,0,0).applyQuaternion(orientation).normalize();
   const localUp = new THREE.Vector3(0,1,0).applyQuaternion(orientation).normalize();
+  appliedForce.set(0, 0, 0);
 
   // Boost (right-click): forward acceleration
   if(input.boost){
     vel.add(localForward.clone().multiplyScalar(BOOST_ACCEL * dt));
+    appliedForce.addScaledVector(localForward, BOOST_ACCEL);
   }
 
   // Compute camera-relative directions for WASD movement
@@ -767,6 +771,7 @@ function animate(){
 
     if(horizAccelForce.lengthSq() > 0.0001){
       horizAccelForce.normalize();
+      appliedForce.addScaledVector(horizAccelForce, HORIZONTAL_ACCEL);
       horizAccelForce.multiplyScalar(HORIZONTAL_ACCEL * dt);
       vel.add(horizAccelForce);
     }
@@ -778,10 +783,12 @@ function animate(){
   // Up-thrust (Space)
   if(input.upThrust){
     vel.y += UP_THRUST * dt;
+    appliedForce.y += UP_THRUST;
   }
 
   // Gravity
   vel.y -= GRAVITY * dt;
+  appliedForce.y -= GRAVITY;
 
   // Air drag/resistance
   vel.multiplyScalar(1.0 - Math.min(0.16, AIR_DRAG * dt * 0.08));
@@ -798,6 +805,7 @@ function animate(){
     // Ground-effect repulsor: lift rises as clearance falls, damped so it settles instead of bobbing
     const depth = Math.max(0, Math.min(1, 1 - clearance / PHYS.hoverBand));
     vel.y += PHYS.hoverLift * depth * dt;
+    appliedForce.y += PHYS.hoverLift * depth;
     vel.y -= vel.y * Math.min(1, 2 * Math.sqrt(PHYS.hoverLift / PHYS.hoverBand) * dt);
     const f = Math.exp(-PHYS.groundFriction * depth * dt);
     vel.x *= f; vel.z *= f;
@@ -814,10 +822,10 @@ function animate(){
     if(vel.y < 0) vel.y = 0;
   }
 
-  // Net acceleration since last frame (includes dodge impulses fired between frames) for the debug arrows
-  if(dt > 1e-5){
-    netAccel.copy(vel).sub(lastFrameVel).divideScalar(dt);
-    lastFrameVel.copy(vel);
+  // Dodge impulses fired between frames count as an applied force on this frame's arrows
+  if(dt > 1e-5 && pendingImpulse.lengthSq() > 0){
+    appliedForce.addScaledVector(pendingImpulse, 1 / dt);
+    pendingImpulse.set(0, 0, 0);
   }
 
   // Apply updated physics to mesh
@@ -861,7 +869,7 @@ function animate(){
 
   if(debugOn){
     for(let i = 0; i < 3; i++){
-      const comp = netAccel.getComponent(i);
+      const comp = appliedForce.getComponent(i);
       const len = Math.min(debugForceMax, Math.abs(comp) * debugForceScale);
       if(len < 0.04){ forceArrows[i].visible = false; continue; }
       forceArrows[i].visible = true;
