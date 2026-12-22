@@ -580,14 +580,27 @@ const debugBox = new THREE.LineSegments(
 );
 debugBox.visible = false;
 sparrow.add(debugBox);
-const forceAxes = [new THREE.Vector3(1,0,0), new THREE.Vector3(0,1,0), new THREE.Vector3(0,0,1)];
-const forceDirs = forceAxes.flatMap(a => [a.clone(), a.clone().negate()]);
-const forceArrows = [
-  new THREE.ArrowHelper(forceAxes[0], new THREE.Vector3(), 1, 0xff3b30),
-  new THREE.ArrowHelper(forceAxes[1], new THREE.Vector3(), 1, 0x34c759),
-  new THREE.ArrowHelper(forceAxes[2], new THREE.Vector3(), 1, 0x0a84ff),
-];
-forceArrows.forEach(a => { a.visible = false; scene.add(a); });
+// Solid mesh arrows (unit length along +Y) with a dark outline and depthTest off, so the
+// red one stays readable on the red roof. X red, Y green, Z blue; scaled by force strength.
+function makeForceArrow(color){
+  const core = new THREE.MeshBasicMaterial({color, depthTest:false});
+  const rim = new THREE.MeshBasicMaterial({color:0x00121c, depthTest:false});
+  const g = new THREE.Group();
+  const shaft = new THREE.Mesh(new THREE.CylinderGeometry(0.045, 0.045, 0.75, 8).translate(0, 0.375, 0), core);
+  const head = new THREE.Mesh(new THREE.ConeGeometry(0.15, 0.25, 10).translate(0, 0.875, 0), core);
+  const rimShaft = new THREE.Mesh(new THREE.CylinderGeometry(0.085, 0.085, 0.79, 8).translate(0, 0.385, 0), rim);
+  const rimHead = new THREE.Mesh(new THREE.ConeGeometry(0.205, 0.30, 10).translate(0, 0.895, 0), rim);
+  rimShaft.renderOrder = 998; rimHead.renderOrder = 998; shaft.renderOrder = 999; head.renderOrder = 999;
+  g.add(rimShaft, rimHead, shaft, head);
+  g.visible = false;
+  scene.add(g);
+  return g;
+}
+const forceArrows = [makeForceArrow(0xff3b30), makeForceArrow(0x34c759), makeForceArrow(0x0a84ff)];
+const FORCE_UP = new THREE.Vector3(0,1,0);
+const forceQuats = [new THREE.Vector3(1,0,0), new THREE.Vector3(-1,0,0), new THREE.Vector3(0,1,0),
+                    new THREE.Vector3(0,-1,0), new THREE.Vector3(0,0,1), new THREE.Vector3(0,0,-1)]
+  .map(d => new THREE.Quaternion().setFromUnitVectors(FORCE_UP, d));
 let debugOn = false;
 const netAccel = new THREE.Vector3();
 const lastFrameVel = vel.clone();
@@ -853,8 +866,8 @@ function animate(){
       if(len < 0.04){ forceArrows[i].visible = false; continue; }
       forceArrows[i].visible = true;
       forceArrows[i].position.copy(pos);
-      forceArrows[i].setDirection(forceDirs[i*2 + (comp >= 0 ? 0 : 1)]);
-      forceArrows[i].setLength(len, Math.min(0.5, 0.25 * len), Math.min(0.22, 0.12 * len));
+      forceArrows[i].quaternion.copy(forceQuats[i*2 + (comp >= 0 ? 0 : 1)]);
+      forceArrows[i].scale.setScalar(len);
     }
   }
 
