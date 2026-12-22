@@ -147,7 +147,7 @@ const PHYS = {
   sideAlignMinSpeed: 0.5,      // Min speed to trigger side-facing alignment
   camToSparrowSlerp: 1.5,      // Sparrow aims to camera when free-cam active
   shiftGracePeriod: 0.15,      // Grace period in seconds before destabilizers turn off
-  angVelDecay: 0.8,            // 1/s: coast-down of rotation when destabilizers are off (slight drift, ~1.3 s time constant)
+  angVelDecay: 1.5,            // 1/s: coast-down of rotation when destabilizers are off (~0.67 s time constant)
   angVelInputRate: 3.0,        // 1/s: how fast holding a tilt key spools up to the target spin
   groundRestY: 1.0,            // Pivot height when the craft's belly rests on the roof (y=0)
   groundFriction: 1.6,         // 1/s: horizontal drag while touching the roof
