@@ -151,8 +151,7 @@ const PHYS = {
   angVelInputRate: 3.0,        // 1/s: how fast holding a tilt key spools up to the target spin
   groundRestY: 1.0,            // Pivot height when the craft's belly rests on the roof (y=0)
   groundFriction: 1.6,         // 1/s: horizontal drag while touching the roof
-  groundAlignRate: 2.0,        // 1/s: sparrow leveling rate near the roof
-  turnRate: Math.PI/4,         // rad/s: yaw-only chase of the camera heading in air (45 degrees/s, slow so a slipstream attitude survives)
+  groundAlignRate: 2.0,        // 1/s: sparrow heading chase rate, same on the ground and in the air
   mouseMaxPitch: 1.2           // rad: camera look up/down clamp (~69 degrees)
 
 };
@@ -643,16 +642,14 @@ function animate(){
     window.sparrowFollowOrientation.slerp(levelHeading, alignStep(PHYS.groundAlignRate));
     orientation.copy(window.sparrowFollowOrientation);
   } else {
-    // IN AIR: yaw toward the camera heading only, at a slow fixed rate. A world-Y rotation leaves
+    // IN AIR: same heading chase rate as the ground, but yaw only: a world-Y rotation leaves
     // pitch and roll untouched, so a slipstream attitude survives until you dodge.
     const gEuler = new THREE.Euler().setFromQuaternion(window.gimbalOrientation, 'YXZ');
     const fwdNow = new THREE.Vector3(0,0,1).applyQuaternion(orientation);
     let dYaw = gEuler.y - Math.atan2(fwdNow.x, fwdNow.z);
     dYaw = Math.atan2(Math.sin(dYaw), Math.cos(dYaw));   // wrap to [-PI, PI]
-    const maxStep = PHYS.turnRate * dt;
     if(Math.abs(dYaw) > 1e-4){
-      const step = Math.max(-maxStep, Math.min(maxStep, dYaw));
-      orientation.premultiply(new THREE.Quaternion().setFromAxisAngle(UP_AXIS, step));
+      orientation.premultiply(new THREE.Quaternion().setFromAxisAngle(UP_AXIS, dYaw * alignStep(PHYS.groundAlignRate)));
     }
   }
 
