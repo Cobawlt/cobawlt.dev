@@ -128,7 +128,7 @@ let angularVelocityZ = 0; // Tracks the "spin" momentum for dodges
 // All tunable parameters for flight physics, control responsiveness, and stabilization
 const PHYS = {
   boostAccel: 100.0,           // Right-click boost acceleration (forward)
-  dodgeImpulse: 14.0,          // Q/E dodge impulse magnitude (m/s lateral shove)
+  dodgeImpulse: 22.0,          // Q/E dodge impulse magnitude (m/s along the sparrow's local side axis)
   gravity: 14,                 // Downward acceleration (world units/sec²)
   upThrust: 36.0,              // Space key upward thrust
   horizAccel: 42.0,            // WASD horizontal acceleration (when destabilizers OFF)
@@ -150,10 +150,9 @@ const PHYS = {
   angVelDecay: 3.0,            // 1/s: angular velocity damping, applied via dt so handling is fps independent
   groundRestY: 1.0,            // Pivot height when the craft's belly rests on the roof (y=0)
   groundFriction: 1.6,         // 1/s: horizontal drag while touching the roof
-  groundAlignRate: 0.6,        // 1/s: gimbal leveling rate near the roof (matches old 0.01/frame at 60 Hz)
-  airYawAlignRate: 0.8,        // 1/s: how fast the nose follows camera yaw in air (old 0.0005/frame took ~33 s)
-  dodgeCarve: 0.10,            // radians: dodge turns horizontal velocity toward the dodge side
-  dodgeYawKick: 1.2            // rad/s: yaw spin added by a dodge
+  groundAlignRate: 2.0,        // 1/s: sparrow leveling rate near the roof
+  turnRate: Math.PI,           // rad/s: sparrow turns toward the camera heading in air (180 degrees/s)
+  mouseMaxPitch: 1.2           // rad: camera look up/down clamp (~69 degrees)
 
 };
 
@@ -403,8 +402,8 @@ const keyDownMap = {
     if(input.moveR) input.tiltR = true;
   },
   'Space': ()=> input.upThrust = true,
-  'KeyE': ()=> triggerDodge('left'),
-  'KeyQ': ()=> triggerDodge('right')
+  'KeyQ': ()=> triggerDodge('left'),
+  'KeyE': ()=> triggerDodge('right')
 };
 
 // Key up handlers: release input state
@@ -501,40 +500,22 @@ window.addEventListener('mousemove', (ev)=>{
 // ============================================================================
 // DODGE LOGIC & HELPERS
 // ============================================================================
-// Trigger a dodge impulse with slipstream roll and centripetal force
+// Trigger a dodge. Thrust is pure local +X or -X (the side thrusters), so when the
+// sparrow is rolled on its side the dodge pushes along world forward/up instead.
 function triggerDodge(side){
   const now = performance.now() / 1000;
   if(now - lastDodgeTime < DODGE_COOLDOWN) return;
+  // D2: a dodge while destabilizers are held is swallowed ("sucks you in"): release Shift first
+  if(destabilizers) return;
   lastDodgeTime = now;
 
   const q = orientation.clone();
   const right = new THREE.Vector3(1,0,0).applyQuaternion(q).normalize();
-  let dir = (side === 'right') ? right.clone() : right.clone().negate();
-
-  // 1. Primary Shove
+  const dir = (side === 'right') ? right : right.clone().negate();
   vel.add(dir.multiplyScalar(DODGE_IMPULSE));
-
-  // 2. Carve: turn horizontal velocity toward the dodge side, and yaw the craft into it
-  const sign = (side === 'right') ? 1 : -1;
-  vel.applyAxisAngle(UP_AXIS, sign * PHYS.dodgeCarve);
-  angularVelocityY += sign * PHYS.dodgeYawKick;
 }
 const UP_AXIS = new THREE.Vector3(0, 1, 0);
 
-
-// ============================================================================
-// HELPER: Look rotation quaternion
-// ============================================================================
-// Create a quaternion that points a local +Z forward and maintains local +Y as up
-function lookRotation(forward, up){
-  const z = forward.clone().normalize();
-  const x = new THREE.Vector3().crossVectors(up, z).normalize();
-  const y = new THREE.Vector3().crossVectors(z, x).normalize();
-  const m = new THREE.Matrix4();
-  m.makeBasis(x, y, z);
-  const q = new THREE.Quaternion().setFromRotationMatrix(m);
-  return q;
-}
 
 // ============================================================================
 // UI ELEMENT REFERENCES & SLIDER HANDLERS (safe-guarded)
@@ -603,13 +584,15 @@ function animate(){
 // ========== GIMBAL ORIENTATION: Mouse position controls gimbal facing ==========
 // ========== GIMBAL ORIENTATION: Locked until Pointer Lock ==========
   if (windowHasFocus && document.pointerLockElement === canvas) {
-    if (Math.abs(pointerDelta.x) > 0.0001) {
-      const yaw = -pointerDelta.x * MOUSE_SENS;
-      const qYaw = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), yaw);
-      window.gimbalOrientation.premultiply(qYaw);
-      pointerDelta.x = 0;
+    if (Math.abs(pointerDelta.x) > 0.0001 || Math.abs(pointerDelta.y) > 0.0001) {
+      const e = new THREE.Euler().setFromQuaternion(window.gimbalOrientation, 'YXZ');
+      e.y -= pointerDelta.x * MOUSE_SENS;   // camera looks along local +Z, so screen-right is -X
+      e.x += pointerDelta.y * MOUSE_SENS;   // mouse up looks up
+      e.x = Math.max(-PHYS.mouseMaxPitch, Math.min(PHYS.mouseMaxPitch, e.x));
+      e.z = 0;                               // camera stays horizon level
+      window.gimbalOrientation.setFromEuler(e);
+      pointerDelta.x = 0; pointerDelta.y = 0;
     }
-    pointerDelta.y = 0;
   }
   // No "else" block means the camera orientation remains static if not locked
   window.gimbalOrientation.normalize();
@@ -645,27 +628,20 @@ function animate(){
   const distFromGround = pos.y - 0.0;
   const isDestabilizing = destabilizers || (destReleasedAt && (t - destReleasedAt < PHYS.shiftGracePeriod));
 
-  if(!windowHasFocus) {
+  if(!windowHasFocus || isDestabilizing) {
+    // Destabilizers held (or tabbed out): manual attitude, camera does not steer
     window.sparrowFollowOrientation.copy(orientation);
-  } else if(isDestabilizing) {
-    // Destabilizer Manual Tilt logic remains here...
-    window.sparrowFollowOrientation.copy(orientation);
+  } else if(distFromGround < 1.2) {
+    // Near ground: level out toward the camera's heading only (no pitch), keep it flat on the roof
+    const gEuler = new THREE.Euler().setFromQuaternion(window.gimbalOrientation, 'YXZ');
+    const levelHeading = new THREE.Quaternion().setFromEuler(new THREE.Euler(0, gEuler.y, 0, 'YXZ'));
+    window.sparrowFollowOrientation.slerp(levelHeading, alignStep(PHYS.groundAlignRate));
+    orientation.copy(window.sparrowFollowOrientation);
   } else {
-    // Disable auto-leveling when above 2m height
-    if(pos.y > 2) {
-      // High altitude: maintain current orientation, no auto-leveling
-      window.sparrowFollowOrientation.copy(orientation);
-    } else if(distFromGround < 1.2) {
-      // Near ground: Keep auto-leveling active
-      window.sparrowFollowOrientation.slerp(window.gimbalOrientation, alignStep(PHYS.groundAlignRate));
-      orientation.copy(window.sparrowFollowOrientation);
-    } else {
-      // IN AIR (below 2m): Only follow Camera Yaw (Left/Right)
-      const gEuler = new THREE.Euler().setFromQuaternion(window.gimbalOrientation, 'YXZ');
-      const yawOnly = new THREE.Quaternion().setFromEuler(new THREE.Euler(0, gEuler.y, 0, 'YXZ'));
-
-      // Weak slerp so the nose points forward without forcing the sparrow to "snap" level
-      orientation.slerp(yawOnly, alignStep(PHYS.airYawAlignRate));
+    // IN AIR: turn toward the full camera heading (yaw + pitch) at a constant angular rate
+    const angle = orientation.angleTo(window.gimbalOrientation);
+    if(angle > 1e-4){
+      orientation.slerp(window.gimbalOrientation, Math.min(1, (PHYS.turnRate * dt) / angle));
     }
   }
 
@@ -782,14 +758,6 @@ function animate(){
   const restY = PHYS.groundRestY; // pivot height with the belly on the roof
   const dist = pos.y - restY;
   if(dist < GROUND_ALIGN_DIST){
-    // Compute forward projected onto ground plane
-    const forwardVec = new THREE.Vector3(0,0,1).applyQuaternion(window.gimbalOrientation).clone();
-    forwardVec.y = 0;  // Project to XZ plane
-    if(forwardVec.lengthSq() < 1e-6) forwardVec.set(0,0,1);
-    forwardVec.normalize();
-    // Build target quaternion with ground-up normal
-    const targetQ = lookRotation(forwardVec, new THREE.Vector3(0,1,0));
-    window.gimbalOrientation.slerp(targetQ, alignStep(PHYS.groundAlignRate));
     // Roof contact: rest on the surface, kill downward speed (no bounce), rub off horizontal speed
     if(pos.y <= restY + 0.001){
       pos.y = restY;
