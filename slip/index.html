@@ -22,12 +22,15 @@
   footer{position: absolute;right:12px;bottom:12px;color:#073b5a;font-size:12px}
   .big{font-weight:700;color:#032a45;margin-bottom:4px;}
   .status { margin-top:6px; font-size:12px; color:#052a45; line-height: 1.4; }
+  .debug-btn{margin-top:8px;font:12px system-ui,sans-serif;padding:4px 8px;border:1px solid #7fa3b8;border-radius:6px;background:#ffffff;color:#032a45;cursor:pointer}
+  .debug-btn.on{background:#032a45;color:#ffffff;border-color:#032a45}
 </style>
 </head>
 <body>
 <canvas id="canvas"></canvas>
 <div id="overlay">
   <div class="big">i cant help but notice cobwalt is flying</div>
+  <button id="debugToggle" class="debug-btn" type="button">debug: collision box + forces</button>
 
   <div class="param"><input id="boostRange" type="range" value="60"></div>
   <div class="param"><input id="dodgeRange" type="range" value="100"></div>
@@ -128,7 +131,7 @@ let angularVelocityZ = 0; // Tracks the "spin" momentum for dodges
 // All tunable parameters for flight physics, control responsiveness, and stabilization
 const PHYS = {
   boostAccel: 100.0,           // Right-click boost acceleration (forward)
-  dodgeImpulse: 22.0,          // Q/E dodge impulse magnitude (m/s along the sparrow's local side axis)
+  dodgeImpulse: 30.0,          // Q/E dodge impulse magnitude (m/s along the sparrow's local side axis)
   gravity: 24,                 // Downward acceleration (world units/sec²)
   upThrust: 46.0,              // Space key upward thrust (keeps the same climb rate at the heavier gravity)
   horizAccel: 42.0,            // WASD horizontal acceleration (when destabilizers OFF)
@@ -148,7 +151,7 @@ const PHYS = {
   camToSparrowSlerp: 1.5,      // Sparrow aims to camera when free-cam active
   shiftGracePeriod: 0.15,      // Grace period in seconds before destabilizers turn off
   angVelDecay: 1.5,            // 1/s: coast-down of rotation when destabilizers are off (~0.67 s time constant)
-  tiltStart: 0.30,             // fraction of full spin rate applied on the press frame
+  tiltStart: 0.18,             // fraction of full spin rate applied on the press frame
   tiltRamp: 0.40,              // seconds of hold to reach full spin rate
   groundFriction: 1.6,         // 1/s: repulsor drag, scaled by how deep the craft sits in the hover band
   hoverBand: 1.0,              // units: ground-effect repulsor reach above the roof
@@ -568,6 +571,33 @@ function groundClearance(p, q){
   for(const c of CRAFT_CORNERS){ _corner.copy(c).applyQuaternion(q); if(_corner.y < m) m = _corner.y; }
   return p.y + m;
 }
+// Debug overlay: the same collision box ground clearance uses, plus red/green/blue
+// arrows for the net X/Y/Z force (acceleration) on the sparrow, length scaled by strength.
+const debugForceScale = 0.05, debugForceMax = 12;
+const debugBox = new THREE.LineSegments(
+  new THREE.EdgesGeometry(new THREE.BoxGeometry(4.08, 2.15, 8.64).translate(0, 0.075, 1.42)),
+  new THREE.LineBasicMaterial({color:0x00e5ff})
+);
+debugBox.visible = false;
+sparrow.add(debugBox);
+const forceAxes = [new THREE.Vector3(1,0,0), new THREE.Vector3(0,1,0), new THREE.Vector3(0,0,1)];
+const forceDirs = forceAxes.flatMap(a => [a.clone(), a.clone().negate()]);
+const forceArrows = [
+  new THREE.ArrowHelper(forceAxes[0], new THREE.Vector3(), 1, 0xff3b30),
+  new THREE.ArrowHelper(forceAxes[1], new THREE.Vector3(), 1, 0x34c759),
+  new THREE.ArrowHelper(forceAxes[2], new THREE.Vector3(), 1, 0x0a84ff),
+];
+forceArrows.forEach(a => { a.visible = false; scene.add(a); });
+let debugOn = false;
+const netAccel = new THREE.Vector3();
+const lastFrameVel = vel.clone();
+const debugBtn = document.getElementById('debugToggle');
+debugBtn.addEventListener('click', ()=>{
+  debugOn = !debugOn;
+  debugBox.visible = debugOn;
+  forceArrows.forEach(a => a.visible = debugOn);
+  debugBtn.classList.toggle('on', debugOn);
+});
 let lastT = performance.now()/1000;
 let fpsTimer = performance.now();
 let frameCount = 0;
@@ -771,6 +801,12 @@ function animate(){
     if(vel.y < 0) vel.y = 0;
   }
 
+  // Net acceleration since last frame (includes dodge impulses fired between frames) for the debug arrows
+  if(dt > 1e-5){
+    netAccel.copy(vel).sub(lastFrameVel).divideScalar(dt);
+    lastFrameVel.copy(vel);
+  }
+
   // Apply updated physics to mesh
   sparrow.position.copy(pos);
   sparrow.quaternion.copy(orientation);
@@ -808,6 +844,18 @@ function animate(){
   const minCameraHeight = 0.5;
   if(camera.position.y < groundY + minCameraHeight){
     camera.position.y = groundY + minCameraHeight;
+  }
+
+  if(debugOn){
+    for(let i = 0; i < 3; i++){
+      const comp = netAccel.getComponent(i);
+      const len = Math.min(debugForceMax, Math.abs(comp) * debugForceScale);
+      if(len < 0.04){ forceArrows[i].visible = false; continue; }
+      forceArrows[i].visible = true;
+      forceArrows[i].position.copy(pos);
+      forceArrows[i].setDirection(forceDirs[i*2 + (comp >= 0 ? 0 : 1)]);
+      forceArrows[i].setLength(len, Math.min(0.5, 0.25 * len), Math.min(0.22, 0.12 * len));
+    }
   }
 
   renderer.render(scene, camera);
