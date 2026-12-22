@@ -71,6 +71,49 @@
     .slip-link:hover {
       opacity: 1;
     }
+
+    /* dot count slider (bottom-right, quiet until hovered) */
+    .dot-slider {
+      position: fixed;
+      right: 25px;
+      bottom: 22px;
+      width: 110px;
+      margin: 0;
+      opacity: 0.3;
+      transition: opacity 0.2s;
+      cursor: pointer;
+      z-index: 5;
+      -webkit-appearance: none;
+      appearance: none;
+      background: transparent;
+    }
+    .dot-slider:hover, .dot-slider:focus-visible { opacity: 1; }
+    .dot-slider::-webkit-slider-runnable-track {
+      height: 2px;
+      border-radius: 1px;
+      background: rgba(255, 255, 255, 0.35);
+    }
+    .dot-slider::-webkit-slider-thumb {
+      -webkit-appearance: none;
+      appearance: none;
+      width: 10px; height: 10px;
+      margin-top: -4px;
+      border-radius: 50%;
+      background: #fff;
+      opacity: 0.85;
+    }
+    .dot-slider::-moz-range-track {
+      height: 2px;
+      border-radius: 1px;
+      background: rgba(255, 255, 255, 0.35);
+    }
+    .dot-slider::-moz-range-thumb {
+      width: 10px; height: 10px;
+      border: 0;
+      border-radius: 50%;
+      background: #fff;
+      opacity: 0.85;
+    }
   </style>
 </head>
 <body>
@@ -80,6 +123,8 @@
   <div class="sub-text">not much here rn :(</div>
 
   <a href="/slip" class="slip-link">slip</a>
+
+  <input type="range" id="dotSlider" class="dot-slider" min="50" max="500" step="10" value="150" aria-label="Number of dots" />
 
   <script>
     const canvas = document.getElementById('canvas');
@@ -108,11 +153,15 @@
       mouse.x = e.clientX;
       mouse.y = e.clientY;
     });
+    document.documentElement.addEventListener('mouseleave', () => {
+      mouse.x = null;
+      mouse.y = null;
+    });
 
     resize();
     if (document.fonts && document.fonts.ready) document.fonts.ready.then(getTextRect);
 
-    const dotCount = 150;
+    const MAX_DOTS = 500;
     const dots = [];
     const minSpeed = 0.2;
     const maxSpeed = 0.5;
@@ -125,10 +174,12 @@
     const cellSize = maxConnectDist;
     const grid = new Map();
     const gridKey = (cx, cy) => cx * 1024 + cy;
-    const top4 = new Int32Array(dotCount * 4);
-    const top4d = new Float64Array(dotCount * 4);
-    const top4n = new Int32Array(dotCount);
+    const top4 = new Int32Array(MAX_DOTS * 4);
+    const top4d = new Float64Array(MAX_DOTS * 4);
+    const top4n = new Int32Array(MAX_DOTS);
     const pairSet = new Set();
+    // Fixed stride so a pair key stays valid when the dot count changes.
+    const PAIR_STRIDE = MAX_DOTS;
 
     // Lines are drawn in a handful of quantized alpha buckets instead of one stroke per line.
     const BUCKETS = 8;
@@ -148,18 +199,32 @@
       };
     }
 
-    for (let i = 0; i < dotCount; i++) {
+    function makeDot() {
       const { vx, vy, baseSpeed } = randomVelocity();
-      dots.push({
+      return {
         x: Math.random() * width,
         y: Math.random() * height,
         vx, vy,
         baseSpeed,
         baseSize: 3 + Math.random() * 2,
+        size: 1,
         alpha: 1,
         fadingOut: false,
-      });
+      };
     }
+
+    for (let i = 0; i < 150; i++) dots.push(makeDot());
+
+    const slider = document.getElementById('dotSlider');
+    slider.addEventListener('input', () => {
+      const want = +slider.value;
+      while (dots.length > want) dots.pop();
+      while (dots.length < want) dots.push(makeDot());
+      for (const key of lineOpacities.keys()) {
+        const i = (key / PAIR_STRIDE) | 0;
+        if (i >= want || key - i * PAIR_STRIDE >= want) lineOpacities.delete(key);
+      }
+    });
 
     function bounceFromCursor(dot) {
       if (mouse.x === null || mouse.y === null) return false;
@@ -178,12 +243,15 @@
       return false;
     }
 
+    function inRect(x, y, rect, buffer) {
+      return (
+        x > rect.x - buffer && x < rect.x + rect.width + buffer &&
+        y > rect.y - buffer && y < rect.y + rect.height + buffer
+      );
+    }
+
     function bounceFromRect(dot, rect) {
-      const buffer = 5;
-      if (
-        dot.x > rect.x - buffer && dot.x < rect.x + rect.width + buffer &&
-        dot.y > rect.y - buffer && dot.y < rect.y + rect.height + buffer
-      ) {
+      if (inRect(dot.x, dot.y, rect, 5)) {
         if (!dot.fadingOut) {
           dot.fadingOut = true;
         }
@@ -212,8 +280,11 @@
 
       dot.alpha -= 0.02;
       if (dot.alpha <= 0) {
-        dot.x = Math.random() * width;
-        dot.y = Math.random() * height;
+        let tries = 0;
+        do {
+          dot.x = Math.random() * width;
+          dot.y = Math.random() * height;
+        } while (inRect(dot.x, dot.y, textRect, 5) && ++tries < 20);
         const { vx, vy, baseSpeed } = randomVelocity();
         dot.vx = vx; dot.vy = vy; dot.baseSpeed = baseSpeed;
         dot.alpha = 1;
@@ -223,7 +294,7 @@
 
     function buildGrid() {
       for (const col of grid.values()) col.length = 0;
-      for (let i = 0; i < dotCount; i++) {
+      for (let i = 0; i < dots.length; i++) {
         const dot = dots[i];
         if (dot.fadingOut) continue;
         const key = gridKey(Math.floor(dot.x / cellSize), Math.floor(dot.y / cellSize));
@@ -236,7 +307,7 @@
     // 4 nearest neighbours per dot, from the 3x3 cell neighbourhood only.
     function findNeighbors() {
       top4n.fill(0);
-      for (let i = 0; i < dotCount; i++) {
+      for (let i = 0; i < dots.length; i++) {
         const dot = dots[i];
         if (dot.fadingOut) continue;
 
@@ -276,11 +347,11 @@
       }
 
       pairSet.clear();
-      for (let i = 0; i < dotCount; i++) {
+      for (let i = 0; i < dots.length; i++) {
         const n = top4n[i];
         for (let k = 0; k < n; k++) {
           const j = top4[i * 4 + k];
-          pairSet.add(i < j ? i * dotCount + j : j * dotCount + i);
+          pairSet.add(i < j ? i * PAIR_STRIDE + j : j * PAIR_STRIDE + i);
         }
       }
     }
@@ -314,8 +385,8 @@
       for (const [key, val] of lineOpacities) {
         if (val.opacity <= 0 || val.progress <= 0) continue;
 
-        const i = (key / dotCount) | 0;
-        const j = key - i * dotCount;
+        const i = (key / PAIR_STRIDE) | 0;
+        const j = key - i * PAIR_STRIDE;
         const d1 = dots[i], d2 = dots[j];
         const progress = val.progress;
 
@@ -348,7 +419,7 @@
     }
 
     function handleDotCollisions() {
-      for (let i = 0; i < dotCount; i++) {
+      for (let i = 0; i < dots.length; i++) {
         const a = dots[i];
         if (a.fadingOut) continue;
 
@@ -368,7 +439,7 @@
               const dx = b.x - a.x;
               const dy = b.y - a.y;
               const dist = Math.sqrt(dx * dx + dy * dy);
-              const minDist = (a.baseSize + b.baseSize);
+              const minDist = (a.size + b.size);
 
               if (dist > 0 && dist < minDist) {
                 const nx = dx / dist, ny = dy / dist;
@@ -428,6 +499,16 @@
     });
     canvas.addEventListener('mouseup', () => { attracting = false; });
 
+    // A press or drag can end outside the canvas: release attraction on the window.
+    window.addEventListener('mouseup', () => { attracting = false; });
+    window.addEventListener('touchend', () => { attracting = false; }, { passive: true });
+    window.addEventListener('touchcancel', () => { attracting = false; }, { passive: true });
+    window.addEventListener('blur', () => {
+      attracting = false;
+      mouse.x = null;
+      mouse.y = null;
+    });
+
     canvas.addEventListener('touchstart', e => {
       attracting = true;
       if (e.touches.length > 0) {
@@ -486,7 +567,7 @@
       // One path for every opaque dot, one fill. Fading dots are rare and get their own fill.
       const hasMouse = mouse.x !== null && mouse.y !== null;
 
-      for (let i = 0; i < dotCount; i++) {
+      for (let i = 0; i < dots.length; i++) {
         const dot = dots[i];
         let size = 1;
 
@@ -497,7 +578,7 @@
           const maxDist = 200;
           if (dist < maxDist) {
             const factor = 1 - (dist / maxDist);
-            size = 0.75 + factor * dot.baseSize;
+            size = 1 + factor * (dot.baseSize - 0.25);
           }
         }
         dot.size = size;
