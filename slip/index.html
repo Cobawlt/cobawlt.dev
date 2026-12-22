@@ -147,7 +147,8 @@ const PHYS = {
   sideAlignMinSpeed: 0.5,      // Min speed to trigger side-facing alignment
   camToSparrowSlerp: 1.5,      // Sparrow aims to camera when free-cam active
   shiftGracePeriod: 0.15,      // Grace period in seconds before destabilizers turn off
-  angVelDecay: 3.0,            // 1/s: angular velocity damping, applied via dt so handling is fps independent
+  angVelDecay: 0.8,            // 1/s: coast-down of rotation when destabilizers are off (slight drift, ~1.3 s time constant)
+  angVelInputRate: 3.0,        // 1/s: how fast holding a tilt key spools up to the target spin
   groundRestY: 1.0,            // Pivot height when the craft's belly rests on the roof (y=0)
   groundFriction: 1.6,         // 1/s: horizontal drag while touching the roof
   groundAlignRate: 2.0,        // 1/s: sparrow leveling rate near the roof
@@ -620,14 +621,17 @@ function animate(){
     const frameYaw = new THREE.Quaternion().setFromAxisAngle(UP_AXIS, angularVelocityY * dt);
     orientation.multiply(frameYaw);
   }
-  angularVelocityX *= angDamp;
-  angularVelocityY *= angDamp;
-  angularVelocityZ *= angDamp;
+  const angWind = Math.exp(-PHYS.angVelInputRate * dt);
   const alignStep = (rate) => 1 - Math.exp(-rate * dt);
-
 
   const distFromGround = pos.y - 0.0;
   const isDestabilizing = destabilizers || (destReleasedAt && (t - destReleasedAt < PHYS.shiftGracePeriod));
+  // Yaw never takes tilt input; X/Z coast here unless a tilt key (below) is spooling them up
+  angularVelocityY *= angDamp;
+  if(!isDestabilizing){
+    angularVelocityX *= angDamp;
+    angularVelocityZ *= angDamp;
+  }
 
   if(!windowHasFocus || isDestabilizing) {
     // Destabilizers held (or tabbed out): manual attitude, camera does not steer
@@ -697,11 +701,15 @@ function animate(){
 
     // Pitch with inertia: exponential approach to the target spin rate (dt scaled)
     if(Math.abs(pitchInput) > 0.001){
-      angularVelocityX += pitchInput * PITCH_SPEED * pitchAccel * (1 - angDamp);
+      angularVelocityX += (pitchInput * PITCH_SPEED * pitchAccel - angularVelocityX) * (1 - angWind);
+    } else {
+      angularVelocityX *= angDamp;
     }
     // Roll with inertia: exponential approach to the target spin rate (dt scaled)
     if(Math.abs(rollInput) > 0.001){
-      angularVelocityZ += rollInput * ROLL_SPEED * rollAccel * (1 - angDamp);
+      angularVelocityZ += (rollInput * ROLL_SPEED * rollAccel - angularVelocityZ) * (1 - angWind);
+    } else {
+      angularVelocityZ *= angDamp;
     }
   }
 
