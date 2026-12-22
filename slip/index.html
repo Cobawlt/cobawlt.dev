@@ -208,11 +208,7 @@ floor.position.y = 0;
 scene.add(floor);
 console.log('floor added'); if(statusInit) statusInit.textContent = 'Model: floor added';
 
-// Subtle grid helper for depth perception
-const grid = new THREE.GridHelper(10000, 500, 0xff3d3d, 0xff3d3d);
-grid.position.y = 0.003;
-scene.add(grid);
-console.log('grid added');
+// (the old flat GridHelper was removed when the terrain hills went in; it drew lines over the slopes)
 
 // ============================================================================
 // SPARROW MODEL (PROCEDURAL + EXTERNAL)
@@ -563,6 +559,60 @@ if(yawSpeedRange) yawSpeedRange.addEventListener('input', ()=> updateYawSpeed(ya
 // ============================================================================
 const X_AXIS = new THREE.Vector3(1, 0, 0);
 const Z_AXIS = new THREE.Vector3(0, 0, 1);
+// ============================================================================
+// TERRAIN: raised 20-unit grid squares with a 45-degree skirt down to the base plane.
+// One deterministic scatter of hills; spacing >= 3 cells so their skirts never overlap.
+// ============================================================================
+const CELL = 20;
+const HILLS = (() => {
+  let seed = 1337;
+  const rnd = () => (seed = (seed * 1664525 + 1013904223) >>> 0) / 4294967296;
+  const out = [];
+  for(let cx = -8; cx <= 8; cx++) for(let cz = -8; cz <= 8; cz++){
+    if(Math.abs(cx) <= 1 && Math.abs(cz) <= 1) continue;                        // keep spawn flat
+    if(out.some(s => Math.max(Math.abs(s.cx - cx), Math.abs(s.cz - cz)) < 3)) continue;
+    if(rnd() < 0.45) out.push({ cx, cz, x0: cx * CELL, z0: cz * CELL, h: 8 + 4 * Math.floor(rnd() * 4) });
+  }
+  return out;
+})();
+// Terrain height at a world point: plateau over the cell, 45-degree skirt via Chebyshev distance
+function terrainHeight(x, z){
+  let h = 0;
+  for(const s of HILLS){
+    const u = x - s.x0, v = z - s.z0;
+    if(u <= -s.h || u >= CELL + s.h || v <= -s.h || v >= CELL + s.h) continue;
+    const dx = u < 0 ? -u : (u > CELL ? u - CELL : 0);
+    const dz = v < 0 ? -v : (v > CELL ? v - CELL : 0);
+    const hh = s.h - Math.max(dx, dz);
+    if(hh > h) h = hh;
+  }
+  return h;
+}
+{
+  const pos = [];
+  const quad = (a,b,c,d) => pos.push(...a,...b,...c, ...a,...c,...d);
+  const tri = (a,b,c) => pos.push(...a,...b,...c);
+  for(const s of HILLS){
+    const { x0, z0, h } = s, x1 = x0 + CELL, z1 = z0 + CELL;
+    quad([x0,h,z0], [x0,h,z1], [x1,h,z1], [x1,h,z0]);          // plateau top
+    quad([x0,h,z1], [x1,h,z1], [x1,0,z1+h], [x0,0,z1+h]);      // +Z skirt
+    quad([x0,h,z0], [x1,h,z0], [x1,0,z0-h], [x0,0,z0-h]);      // -Z skirt
+    quad([x1,h,z0], [x1,h,z1], [x1+h,0,z1], [x1+h,0,z0]);      // +X skirt
+    quad([x0,h,z0], [x0,h,z1], [x0-h,0,z1], [x0-h,0,z0]);      // -X skirt
+    for(const sx of [1,-1]) for(const sz of [1,-1]){            // diagonal corner pyramids
+      const cx0 = sx > 0 ? x1 : x0, cz0 = sz > 0 ? z1 : z0;
+      const c = [cx0,h,cz0], p1 = [cx0 + sx*h,0,cz0], p2 = [cx0,0,cz0 + sz*h], p3 = [cx0 + sx*h,0,cz0 + sz*h];
+      tri(c,p1,p3); tri(c,p3,p2);
+    }
+  }
+  const terrainGeo = new THREE.BufferGeometry();
+  terrainGeo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  terrainGeo.computeVertexNormals();
+  const terrain = new THREE.Mesh(terrainGeo, new THREE.MeshStandardMaterial({
+    color:0xff3d3d, metalness:0.05, roughness:0.9, flatShading:true, side:THREE.DoubleSide }));
+  scene.add(terrain);
+}
+
 // Craft box in sparrow-local units, measured from the loaded model around the pivot:
 // x +-2.04, y -1.0..1.15, z -2.9..5.74. Clearance uses whichever corner is lowest after rotation.
 const CRAFT_CORNERS = [];
@@ -570,8 +620,12 @@ for(const x of [-2.04, 2.04]) for(const y of [-1.0, 1.15]) for(const z of [-2.9,
 const _corner = new THREE.Vector3();
 function groundClearance(p, q){
   let m = Infinity;
-  for(const c of CRAFT_CORNERS){ _corner.copy(c).applyQuaternion(q); if(_corner.y < m) m = _corner.y; }
-  return p.y + m;
+  for(const c of CRAFT_CORNERS){
+    _corner.copy(c).applyQuaternion(q);
+    const c2 = (p.y + _corner.y) - terrainHeight(p.x + _corner.x, p.z + _corner.z);
+    if(c2 < m) m = c2;
+  }
+  return m;
 }
 // Debug overlay: the same collision box ground clearance uses, plus red/green/blue
 // arrows for the net X/Y/Z force (acceleration) on the sparrow, length scaled by strength.
@@ -605,6 +659,7 @@ const forceQuats = [new THREE.Vector3(1,0,0), new THREE.Vector3(-1,0,0), new THR
   .map(d => new THREE.Quaternion().setFromUnitVectors(FORCE_UP, d));
 let debugOn = false;
 const appliedForce = new THREE.Vector3();   // sum of commanded forces (thrust, gravity, hover, impulses), drag excluded
+const _localForce = new THREE.Vector3(), _invQ = new THREE.Quaternion();
 const pendingImpulse = new THREE.Vector3(); // dodge impulses fired between frames
 const debugBtn = document.getElementById('debugToggle');
 debugBtn.addEventListener('click', ()=>{
@@ -863,18 +918,22 @@ function animate(){
 
   // Prevent camera from clipping into the ground
   const minCameraHeight = 0.5;
-  if(camera.position.y < groundY + minCameraHeight){
-    camera.position.y = groundY + minCameraHeight;
+  const camFloor = terrainHeight(camera.position.x, camera.position.z) + minCameraHeight;
+  if(camera.position.y < camFloor){
+    camera.position.y = camFloor;
   }
 
   if(debugOn){
+    // Arrows are drawn in the sparrow's own frame: red = local X (its side), green = local Y (up),
+    // blue = local Z (nose), so they roll and pitch with the craft.
+    _localForce.copy(appliedForce).applyQuaternion(_invQ.copy(orientation).invert());
     for(let i = 0; i < 3; i++){
-      const comp = appliedForce.getComponent(i);
+      const comp = _localForce.getComponent(i);
       const len = Math.min(debugForceMax, Math.abs(comp) * debugForceScale);
       if(len < 0.04){ forceArrows[i].visible = false; continue; }
       forceArrows[i].visible = true;
       forceArrows[i].position.copy(pos);
-      forceArrows[i].quaternion.copy(forceQuats[i*2 + (comp >= 0 ? 0 : 1)]);
+      forceArrows[i].quaternion.copy(_invQ.copy(orientation).multiply(forceQuats[i*2 + (comp >= 0 ? 0 : 1)]));
       forceArrows[i].scale.setScalar(len);
     }
   }
