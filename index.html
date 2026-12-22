@@ -83,15 +83,24 @@
 
   <script>
     const canvas = document.getElementById('canvas');
-    const ctx = canvas.getContext('2d');
+    const ctx = canvas.getContext('2d', { alpha: false });
     let width, height;
     const mouse = { x: null, y: null };
+
+    const textElem = document.getElementById('centerText');
+    let textRect = { x: 0, y: 0, width: 0, height: 0 };
+
+    function getTextRect() {
+      const rect = textElem.getBoundingClientRect();
+      textRect = { x: rect.left, y: rect.top, width: rect.width, height: rect.height };
+    }
 
     function resize() {
       width = window.innerWidth;
       height = window.innerHeight;
       canvas.width = width;
       canvas.height = height;
+      getTextRect();
     }
 
     window.addEventListener('resize', resize);
@@ -101,15 +110,33 @@
     });
 
     resize();
+    if (document.fonts && document.fonts.ready) document.fonts.ready.then(getTextRect);
 
     const dotCount = 150;
     const dots = [];
     const minSpeed = 0.2;
     const maxSpeed = 0.5;
     const maxConnectDist = 172.5;
-    const maxBouncesPerSec = 5;
-    const bounceSlowDownRate = 0.02; 
+    const maxConnectDistSq = maxConnectDist * maxConnectDist;
+    const bounceSlowDownRate = 0.02;
     const lineOpacities = new Map();
+
+    // Spatial grid: one bucket per maxConnectDist cell, so a dot only checks its 3x3 neighbourhood.
+    const cellSize = maxConnectDist;
+    const grid = new Map();
+    const gridKey = (cx, cy) => cx * 1024 + cy;
+    const top4 = new Int32Array(dotCount * 4);
+    const top4d = new Float64Array(dotCount * 4);
+    const top4n = new Int32Array(dotCount);
+    const pairSet = new Set();
+
+    // Lines are drawn in a handful of quantized alpha buckets instead of one stroke per line.
+    const BUCKETS = 8;
+    const MAX_OPACITY = 0.35;
+    const bucketColors = [];
+    for (let b = 0; b <= BUCKETS; b++) bucketColors.push(`rgba(200,200,200,${(b / BUCKETS * MAX_OPACITY).toFixed(4)})`);
+    const buckets = [];
+    for (let b = 0; b <= BUCKETS; b++) buckets.push([]);
 
     function randomVelocity() {
       const angle = Math.random() * Math.PI * 2;
@@ -129,31 +156,9 @@
         vx, vy,
         baseSpeed,
         baseSize: 3 + Math.random() * 2,
-        bounceTimes: [],
         alpha: 1,
         fadingOut: false,
-        lastBounceTime: 0,
       });
-    }
-
-    function getTextRect() {
-      const textElem = document.getElementById('centerText');
-      const rect = textElem.getBoundingClientRect();
-      return {
-        x: rect.left, y: rect.top,
-        width: rect.width, height: rect.height
-      };
-    }
-
-    function now() { return performance.now(); }
-
-    function recordBounce(dot) {
-      const t = now();
-      if (dot.lastBounceTime && t - dot.lastBounceTime < 200) return;
-      dot.lastBounceTime = t;
-
-      dot.bounceTimes.push(t);
-      dot.bounceTimes = dot.bounceTimes.filter(time => t - time <= 1000);
     }
 
     function bounceFromCursor(dot) {
@@ -168,7 +173,6 @@
         const force = (repelDist - dist) / repelDist;
         dot.vx += (dx / dist) * force * 0.15;
         dot.vy += (dy / dist) * force * 0.15;
-        recordBounce(dot);
         return true;
       }
       return false;
@@ -182,8 +186,6 @@
       ) {
         if (!dot.fadingOut) {
           dot.fadingOut = true;
-          dot.bounceTimes = [];
-          dot.lastBounceTime = 0;
         }
         return true;
       }
@@ -216,109 +218,175 @@
         dot.vx = vx; dot.vy = vy; dot.baseSpeed = baseSpeed;
         dot.alpha = 1;
         dot.fadingOut = false;
-        dot.bounceTimes = [];
-        dot.lastBounceTime = 0;
       }
     }
 
-    function updateLineOpacities(connections) {
-      for (const key of lineOpacities.keys()) {
-        lineOpacities.set(key, { ...lineOpacities.get(key), active: false });
+    function buildGrid() {
+      for (const col of grid.values()) col.length = 0;
+      for (let i = 0; i < dotCount; i++) {
+        const dot = dots[i];
+        if (dot.fadingOut) continue;
+        const key = gridKey(Math.floor(dot.x / cellSize), Math.floor(dot.y / cellSize));
+        let col = grid.get(key);
+        if (!col) { col = []; grid.set(key, col); }
+        col.push(i);
       }
+    }
 
-      for (const [i, j] of connections) {
-        const key = i < j ? `${i}-${j}` : `${j}-${i}`;
-        const prev = lineOpacities.get(key);
-        if (prev) {
-          const newOpacity = Math.min(prev.opacity + 0.05, 0.35);
-          const newProgress = Math.min((prev.progress || 0) + 0.025, 1);
-          lineOpacities.set(key, { opacity: newOpacity, active: true, progress: newProgress });
-        } else {
-          lineOpacities.set(key, { opacity: 0.05, active: true, progress: 0.025 });
-        }
-      }
+    // 4 nearest neighbours per dot, from the 3x3 cell neighbourhood only.
+    function findNeighbors() {
+      top4n.fill(0);
+      for (let i = 0; i < dotCount; i++) {
+        const dot = dots[i];
+        if (dot.fadingOut) continue;
 
-      for (const [key, val] of lineOpacities.entries()) {
-        if (!val.active) {
-          const newOpacity = val.opacity * 0.9;
-          const newProgress = Math.max((val.progress || 1) - 0.05, 0);
-          if (newOpacity < 0.01 || newProgress <= 0) {
-            lineOpacities.delete(key);
-          } else {
-            lineOpacities.set(key, { opacity: newOpacity, active: false, progress: newProgress });
+        const cx = Math.floor(dot.x / cellSize);
+        const cy = Math.floor(dot.y / cellSize);
+        let n = 0;
+
+        for (let ox = -1; ox <= 1; ox++) {
+          for (let oy = -1; oy <= 1; oy++) {
+            const col = grid.get(gridKey(cx + ox, cy + oy));
+            if (!col) continue;
+            for (let c = 0; c < col.length; c++) {
+              const j = col[c];
+              if (j === i) continue;
+              const other = dots[j];
+              if (other.fadingOut) continue;
+
+              const dx = dot.x - other.x;
+              const dy = dot.y - other.y;
+              const d2 = dx * dx + dy * dy;
+              if (d2 > maxConnectDistSq) continue;
+
+              if (n === 4 && d2 >= top4d[i * 4 + 3]) continue;
+
+              let p = n < 4 ? n++ : 3;
+              while (p > 0 && top4d[i * 4 + p - 1] > d2) {
+                top4d[i * 4 + p] = top4d[i * 4 + p - 1];
+                top4[i * 4 + p] = top4[i * 4 + p - 1];
+                p--;
+              }
+              top4d[i * 4 + p] = d2;
+              top4[i * 4 + p] = j;
+            }
           }
         }
+        top4n[i] = n;
+      }
+
+      pairSet.clear();
+      for (let i = 0; i < dotCount; i++) {
+        const n = top4n[i];
+        for (let k = 0; k < n; k++) {
+          const j = top4[i * 4 + k];
+          pairSet.add(i < j ? i * dotCount + j : j * dotCount + i);
+        }
       }
     }
 
-    function drawLines(dots) {
-      for (const [key, val] of lineOpacities.entries()) {
+    function updateLineOpacities() {
+      for (const val of lineOpacities.values()) val.wasActive = false;
+
+      for (const key of pairSet) {
+        const prev = lineOpacities.get(key);
+        if (prev) {
+          prev.opacity = Math.min(prev.opacity + 0.05, MAX_OPACITY);
+          prev.progress = Math.min(prev.progress + 0.025, 1);
+          prev.wasActive = true;
+        } else {
+          lineOpacities.set(key, { opacity: 0.05, progress: 0.025, wasActive: true });
+        }
+      }
+
+      for (const [key, val] of lineOpacities) {
+        if (!val.wasActive) {
+          val.opacity *= 0.9;
+          val.progress = Math.max(val.progress - 0.05, 0);
+          if (val.opacity < 0.01 || val.progress <= 0) lineOpacities.delete(key);
+        }
+      }
+    }
+
+    function drawLines() {
+      for (let b = 0; b <= BUCKETS; b++) buckets[b].length = 0;
+
+      for (const [key, val] of lineOpacities) {
         if (val.opacity <= 0 || val.progress <= 0) continue;
 
-        const [i, j] = key.split('-').map(Number);
+        const i = (key / dotCount) | 0;
+        const j = key - i * dotCount;
         const d1 = dots[i], d2 = dots[j];
+        const progress = val.progress;
 
         const midX = (d1.x + d2.x) / 2;
         const midY = (d1.y + d2.y) / 2;
+        const p1x = d1.x + (midX - d1.x) * progress;
+        const p1y = d1.y + (midY - d1.y) * progress;
+        const p2x = d2.x + (midX - d2.x) * progress;
+        const p2y = d2.y + (midY - d2.y) * progress;
 
-        const p1x = d1.x + (midX - d1.x) * val.progress;
-        const p1y = d1.y + (midY - d1.y) * val.progress;
+        const b = Math.min(BUCKETS, (val.opacity / MAX_OPACITY * BUCKETS + 0.5) | 0);
+        const arr = buckets[b];
+        arr.push(d1.x, d1.y, p1x, p1y, d2.x, d2.y, p2x, p2y);
+      }
 
-        const p2x = d2.x + (midX - d2.x) * val.progress;
-        const p2y = d2.y + (midY - d2.y) * val.progress;
-
-        ctx.strokeStyle = `rgba(200,200,200,${val.opacity})`;
-        ctx.lineWidth = 0.7;
-
+      ctx.lineWidth = 0.7;
+      for (let b = 1; b <= BUCKETS; b++) {
+        const arr = buckets[b];
+        if (arr.length === 0) continue;
+        ctx.strokeStyle = bucketColors[b];
         ctx.beginPath();
-        ctx.moveTo(d1.x, d1.y);
-        ctx.lineTo(p1x, p1y);
-        ctx.stroke();
-
-        ctx.beginPath();
-        ctx.moveTo(d2.x, d2.y);
-        ctx.lineTo(p2x, p2y);
+        for (let k = 0; k < arr.length; k += 8) {
+          ctx.moveTo(arr[k], arr[k + 1]);
+          ctx.lineTo(arr[k + 2], arr[k + 3]);
+          ctx.moveTo(arr[k + 4], arr[k + 5]);
+          ctx.lineTo(arr[k + 6], arr[k + 7]);
+        }
         ctx.stroke();
       }
     }
 
     function handleDotCollisions() {
-      for (let i = 0; i < dots.length; i++) {
+      for (let i = 0; i < dotCount; i++) {
         const a = dots[i];
         if (a.fadingOut) continue;
 
-        for (let j = i + 1; j < dots.length; j++) {
-          const b = dots[j];
-          if (b.fadingOut) continue;
+        const cx = Math.floor(a.x / cellSize);
+        const cy = Math.floor(a.y / cellSize);
 
-          const dx = b.x - a.x;
-          const dy = b.y - a.y;
-          const dist = Math.sqrt(dx * dx + dy * dy);
-          const minDist = (a.baseSize + b.baseSize);
+        for (let ox = -1; ox <= 1; ox++) {
+          for (let oy = -1; oy <= 1; oy++) {
+            const col = grid.get(gridKey(cx + ox, cy + oy));
+            if (!col) continue;
+            for (let c = 0; c < col.length; c++) {
+              const j = col[c];
+              if (j <= i) continue;
+              const b = dots[j];
+              if (b.fadingOut) continue;
 
-          if (dist > 0 && dist < minDist) {
-            const nx = dx / dist, ny = dy / dist;
-            const overlap = minDist - dist;
+              const dx = b.x - a.x;
+              const dy = b.y - a.y;
+              const dist = Math.sqrt(dx * dx + dy * dy);
+              const minDist = (a.baseSize + b.baseSize);
 
-            a.x -= nx * overlap / 2;
-            a.y -= ny * overlap / 2;
-            b.x += nx * overlap / 2;
-            b.y += ny * overlap / 2;
+              if (dist > 0 && dist < minDist) {
+                const nx = dx / dist, ny = dy / dist;
+                const overlap = minDist - dist;
 
-            const dvx = b.vx - a.vx;
-            const dvy = b.vy - a.vy;
+                a.x -= nx * overlap / 2;
+                a.y -= ny * overlap / 2;
+                b.x += nx * overlap / 2;
+                b.y += ny * overlap / 2;
 
-            const impactSpeed = dvx * nx + dvy * ny;
-            if (impactSpeed < 0) {
-              const impulse = impactSpeed;
-
-              a.vx += impulse * nx;
-              a.vy += impulse * ny;
-              b.vx -= impulse * nx;
-              b.vy -= impulse * ny;
-
-              recordBounce(a);
-              recordBounce(b);
+                const impactSpeed = (b.vx - a.vx) * nx + (b.vy - a.vy) * ny;
+                if (impactSpeed < 0) {
+                  a.vx += impactSpeed * nx;
+                  a.vy += impactSpeed * ny;
+                  b.vx -= impactSpeed * nx;
+                  b.vy -= impactSpeed * ny;
+                }
+              }
             }
           }
         }
@@ -381,53 +449,20 @@
       attractPoint = { x: e.clientX, y: e.clientY };
     });
 
-    canvas.addEventListener('touchstart', e => {
-      if (e.touches.length > 0) {
-        const t = e.touches[0];
-        attractPoint = { x: t.clientX, y: t.clientY };
-      }
-    }, { passive: true });
+    const TAU = Math.PI * 2;
 
     function draw() {
       ctx.clearRect(0, 0, width, height);
-      const textRect = getTextRect();
 
-      const currentConnections = [];
-
-      for (let i = 0; i < dots.length; i++) {
-        const dot = dots[i];
-        if (dot.fadingOut) continue;
-
-        let neighbors = [];
-
-        for (let j = 0; j < dots.length; j++) {
-          if (i === j) continue;
-          const other = dots[j];
-          if (other.fadingOut) continue;
-
-          const dx = dot.x - other.x;
-          const dy = dot.y - other.y;
-          const dist = Math.sqrt(dx * dx + dy * dy);
-
-          if (dist <= maxConnectDist) {
-            neighbors.push({ idx: j, dist });
-          }
-        }
-
-        neighbors = neighbors.sort((a, b) => a.dist - b.dist).slice(0, 4);
-
-        for (const n of neighbors) {
-          currentConnections.push([i, n.idx]);
-        }
-      }
-
-      updateLineOpacities(currentConnections);
-      drawLines(dots);
+      buildGrid();
+      findNeighbors();
+      updateLineOpacities();
+      drawLines();
 
       handleDotCollisions();
       attractDots();
 
-      for (let dot of dots) {
+      for (const dot of dots) {
         if (!dot.fadingOut) {
           dot.x += dot.vx;
           dot.y += dot.vy;
@@ -439,8 +474,6 @@
           if (dot.y < 0) { dot.y = 0; dot.vy = Math.abs(dot.vy); bounced = true; }
           if (dot.y > height) { dot.y = height; dot.vy = -Math.abs(dot.vy); bounced = true; }
 
-          if (bounced) recordBounce(dot);
-
           const bouncedCursor = bounceFromCursor(dot);
           const bouncedText = bounceFromRect(dot, textRect);
 
@@ -448,27 +481,46 @@
         }
 
         fadeOutAndRespawn(dot);
+      }
 
-        let dx = dot.x - mouse.x;
-        let dy = dot.y - mouse.y;
-        let dist = Math.sqrt(dx * dx + dy * dy);
+      // One path for every opaque dot, one fill. Fading dots are rare and get their own fill.
+      const hasMouse = mouse.x !== null && mouse.y !== null;
 
-        // small by default
+      for (let i = 0; i < dotCount; i++) {
+        const dot = dots[i];
         let size = 1;
 
-        if (mouse.x !== null && mouse.y !== null) {
-        const maxDist = 200;
-
+        if (hasMouse) {
+          const dx = dot.x - mouse.x;
+          const dy = dot.y - mouse.y;
+          const dist = Math.sqrt(dx * dx + dy * dy);
+          const maxDist = 200;
           if (dist < maxDist) {
-          // closer = larger
-          const factor = 1 - (dist / maxDist);
-          size = 0.75 + factor * dot.baseSize; // grows up to ~baseSize + 1
-    }
-}
+            const factor = 1 - (dist / maxDist);
+            size = 0.75 + factor * dot.baseSize;
+          }
+        }
+        dot.size = size;
+      }
 
+      ctx.beginPath();
+      let anyOpaque = false;
+      for (const dot of dots) {
+        if (dot.alpha !== 1) continue;
+        ctx.moveTo(dot.x + dot.size, dot.y);
+        ctx.arc(dot.x, dot.y, dot.size, 0, TAU);
+        anyOpaque = true;
+      }
+      if (anyOpaque) {
+        ctx.fillStyle = 'rgba(255,255,255,1)';
+        ctx.fill();
+      }
+
+      for (const dot of dots) {
+        if (dot.alpha === 1) continue;
         ctx.beginPath();
-        ctx.arc(dot.x, dot.y, size, 0, Math.PI * 2);
-        ctx.fillStyle = `rgba(255, 255, 255, ${dot.alpha})`;
+        ctx.arc(dot.x, dot.y, dot.size, 0, TAU);
+        ctx.fillStyle = `rgba(255,255,255,${dot.alpha})`;
         ctx.fill();
       }
 
