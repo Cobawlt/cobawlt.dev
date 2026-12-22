@@ -573,7 +573,7 @@ function groundClearance(p, q){
 }
 // Debug overlay: the same collision box ground clearance uses, plus red/green/blue
 // arrows for the net X/Y/Z force (acceleration) on the sparrow, length scaled by strength.
-const debugForceScale = 0.05, debugForceMax = 12;
+const debugForceScale = 0.08, debugForceMax = 12;
 const debugBox = new THREE.LineSegments(
   new THREE.EdgesGeometry(new THREE.BoxGeometry(4.08, 2.15, 8.64).translate(0, 0.075, 1.42)),
   new THREE.LineBasicMaterial({color:0x00e5ff})
