@@ -138,7 +138,7 @@ const PHYS = {
   rollSpeed: Math.PI*3.0,          // Roll rotation speed when tilting (destab mode) (rad/sec)
   pitchSpeed: Math.PI*3.0,         // Pitch rotation speed when tilting (destab mode) (rad/sec)
   mouseSens: 0.0022,           // Pointer lock mouse sensitivity
-  groundAlignDist: 1.2,        // Distance from ground to trigger alignment (units)
+  groundAlignDist: 1.2,        // Clearance below which the sparrow levels toward the roof
   groundAlignSlerp: 0.1,      // Ground alignment slerp factor per frame
   airStabilizeSlerp: 0.000028,    // Auto-stabilize slerp when destabilizers OFF
   destRecoverDuration: 100.0,    // Time to slow recovery after destabilizers release (sec)
@@ -149,8 +149,9 @@ const PHYS = {
   shiftGracePeriod: 0.15,      // Grace period in seconds before destabilizers turn off
   angVelDecay: 1.5,            // 1/s: coast-down of rotation when destabilizers are off (~0.67 s time constant)
   angVelInputRate: 3.0,        // 1/s: how fast holding a tilt key spools up to the target spin
-  groundRestY: 1.0,            // Pivot height when the craft's belly rests on the roof (y=0)
-  groundFriction: 1.6,         // 1/s: horizontal drag while touching the roof
+  groundFriction: 1.6,         // 1/s: repulsor drag, scaled by how deep the craft sits in the hover band
+  hoverBand: 1.0,              // units: ground-effect repulsor reach above the roof
+  hoverLift: 20.0,             // units/s^2: max repulsor lift at zero clearance (must exceed gravity)
   groundAlignRate: 2.0,        // 1/s: sparrow heading chase rate, same on the ground and in the air
   mouseMaxPitch: 1.2           // rad: camera look up/down clamp (~69 degrees)
 
@@ -565,6 +566,16 @@ if(yawSpeedRange) yawSpeedRange.addEventListener('input', ()=> updateYawSpeed(ya
 // ============================================================================
 const X_AXIS = new THREE.Vector3(1, 0, 0);
 const Z_AXIS = new THREE.Vector3(0, 0, 1);
+// Craft box in sparrow-local units, measured from the loaded model around the pivot:
+// x +-2.04, y -1.0..1.15, z -2.9..5.74. Clearance uses whichever corner is lowest after rotation.
+const CRAFT_CORNERS = [];
+for(const x of [-2.04, 2.04]) for(const y of [-1.0, 1.15]) for(const z of [-2.9, 5.74]) CRAFT_CORNERS.push(new THREE.Vector3(x,y,z));
+const _corner = new THREE.Vector3();
+function groundClearance(p, q){
+  let m = Infinity;
+  for(const c of CRAFT_CORNERS){ _corner.copy(c).applyQuaternion(q); if(_corner.y < m) m = _corner.y; }
+  return p.y + m;
+}
 let lastT = performance.now()/1000;
 let fpsTimer = performance.now();
 let frameCount = 0;
@@ -623,7 +634,7 @@ function animate(){
   const angWind = Math.exp(-PHYS.angVelInputRate * dt);
   const alignStep = (rate) => 1 - Math.exp(-rate * dt);
 
-  const distFromGround = pos.y - 0.0;
+  const clearanceNow = groundClearance(pos, orientation);
   const isDestabilizing = destabilizers || (destReleasedAt && (t - destReleasedAt < PHYS.shiftGracePeriod));
   // Yaw never takes tilt input; X/Z coast here unless a tilt key (below) is spooling them up
   angularVelocityY *= angDamp;
@@ -635,7 +646,7 @@ function animate(){
   if(!windowHasFocus || isDestabilizing) {
     // Destabilizers held (or tabbed out): manual attitude, camera does not steer
     window.sparrowFollowOrientation.copy(orientation);
-  } else if(distFromGround < 1.2) {
+  } else if(clearanceNow < GROUND_ALIGN_DIST) {
     // Near ground: level out toward the camera's heading only (no pitch), keep it flat on the roof
     const gEuler = new THREE.Euler().setFromQuaternion(window.gimbalOrientation, 'YXZ');
     const levelHeading = new THREE.Quaternion().setFromEuler(new THREE.Euler(0, gEuler.y, 0, 'YXZ'));
@@ -761,22 +772,29 @@ function animate(){
   // Speed limiter
   if(vel.length() > MAX_SPEED) vel.setLength(MAX_SPEED);
 
+  // ========== GROUND: hover cushion (forces before the move, so the rest height is fps independent) ==========
+  // Clearance is the lowest corner of the craft box above y=0, so a rolled or pitched sparrow
+  // touches on its wing or nose, not on an invisible belly-height floor.
+  const groundY = 0.0;
+  const clearance = groundClearance(pos, orientation);
+  if(clearance < PHYS.hoverBand){
+    // Ground-effect repulsor: lift rises as clearance falls, damped so it settles instead of bobbing
+    const depth = Math.max(0, Math.min(1, 1 - clearance / PHYS.hoverBand));
+    vel.y += PHYS.hoverLift * depth * dt;
+    vel.y -= vel.y * Math.min(1, 2 * Math.sqrt(PHYS.hoverLift / PHYS.hoverBand) * dt);
+    const f = Math.exp(-PHYS.groundFriction * depth * dt);
+    vel.x *= f; vel.z *= f;
+  }
+
   // Integrate position
   pos.addScaledVector(vel, dt);
 
-  // ========== GROUND ALIGNMENT (when near floor) ==========
-  // Aligns gimbal orientation parallel to ground while preserving forward direction
-  const groundY = 0.0;
-  const restY = PHYS.groundRestY; // pivot height with the belly on the roof
-  const dist = pos.y - restY;
-  if(dist < GROUND_ALIGN_DIST){
-    // Roof contact: rest on the surface, kill downward speed (no bounce), rub off horizontal speed
-    if(pos.y <= restY + 0.001){
-      pos.y = restY;
-      if(vel.y < 0) vel.y = 0;
-      const f = Math.exp(-PHYS.groundFriction * dt);
-      vel.x *= f; vel.z *= f;
-    }
+  // ========== GROUND: hard roof contact ==========
+  const clearanceAfter = groundClearance(pos, orientation);
+  if(clearanceAfter < 0){
+    // Sit on the surface and drop the inward velocity (no bounce)
+    pos.y -= clearanceAfter;
+    if(vel.y < 0) vel.y = 0;
   }
 
   // Apply updated physics to mesh
@@ -824,7 +842,7 @@ function animate(){
   if(t - lastHudT >= 0.1){
     lastHudT = t;
     speedEl.textContent = vel.length().toFixed(1);
-    heightEl.textContent = Math.max(0, pos.y - PHYS.groundRestY).toFixed(1);
+    heightEl.textContent = Math.max(0, groundClearance(pos, orientation)).toFixed(1);
     posXEl.textContent = pos.x.toFixed(2);
     posYEl.textContent = pos.y.toFixed(2);
     posZEl.textContent = pos.z.toFixed(2);
