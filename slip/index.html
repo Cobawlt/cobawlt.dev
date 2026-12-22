@@ -132,8 +132,8 @@ let angularVelocityZ = 0; // Tracks the "spin" momentum for dodges
 const PHYS = {
   boostAccel: 100.0,           // Right-click boost acceleration (forward)
   dodgeImpulse: 22.0,          // Q/E dodge impulse magnitude (m/s along the sparrow's local side axis)
-  gravity: 14,                 // Downward acceleration (world units/sec²)
-  upThrust: 36.0,              // Space key upward thrust
+  gravity: 18,                 // Downward acceleration (world units/sec²)
+  upThrust: 40.0,              // Space key upward thrust (keeps the 22 m/s^2 climb rate)
   horizAccel: 42.0,            // WASD horizontal acceleration (when destabilizers OFF)
   airDrag: 10.0,               // Air resistance damping factor
   maxSpeed: 200.0,             // Speed limiter cap
@@ -155,7 +155,7 @@ const PHYS = {
   tiltRamp: 0.40,              // seconds of hold to reach full spin rate
   groundFriction: 1.6,         // 1/s: repulsor drag, scaled by how deep the craft sits in the hover band
   hoverBand: 1.0,              // units: ground-effect repulsor reach above the roof
-  hoverLift: 20.0,             // units/s^2: max repulsor lift at zero clearance (must exceed gravity; rest hover = hoverBand*(1-g/hoverLift) ~ 0.3)
+  hoverLift: 26.0,             // units/s^2: max repulsor lift at zero clearance (must exceed gravity; rest hover = hoverBand*(1-g/hoverLift) ~ 0.3)
   groundAlignRate: 2.0,        // 1/s: sparrow heading chase rate, same on the ground and in the air
   mouseMaxPitch: 1.2           // rad: camera look up/down clamp (~69 degrees)
 
@@ -559,6 +559,7 @@ if(yawSpeedRange) yawSpeedRange.addEventListener('input', ()=> updateYawSpeed(ya
 // ============================================================================
 const X_AXIS = new THREE.Vector3(1, 0, 0);
 const Z_AXIS = new THREE.Vector3(0, 0, 1);
+const _groundNormal = new THREE.Vector3(), _alignQ = new THREE.Quaternion();
 // ============================================================================
 // TERRAIN: raised 20-unit grid squares with a 45-degree skirt down to the base plane.
 // One deterministic scatter of hills; spacing >= 3 cells so their skirts never overlap.
@@ -611,6 +612,31 @@ function terrainHeight(x, z){
   const terrain = new THREE.Mesh(terrainGeo, new THREE.MeshStandardMaterial({
     color:0xff3d3d, metalness:0.05, roughness:0.9, flatShading:true, side:THREE.DoubleSide }));
   scene.add(terrain);
+}
+// Grid lines drawn on the terrain surface (20-unit cells, sampled every 4 units so they hug the
+// 45-degree skirts exactly; hill heights and edges are all multiples of 4).
+{
+  const R = 500, STEP = 4;
+  const pts = [];
+  for(let c = -R; c <= R; c += CELL){
+    for(let x = -R; x < R; x += STEP){
+      pts.push(x, terrainHeight(x, c) + 0.03, c, x + STEP, terrainHeight(x + STEP, c) + 0.03, c);
+    }
+    for(let z = -R; z < R; z += STEP){
+      pts.push(c, terrainHeight(c, z) + 0.03, z, c, terrainHeight(c, z + STEP) + 0.03, z + STEP);
+    }
+  }
+  const gridGeo = new THREE.BufferGeometry();
+  gridGeo.setAttribute('position', new THREE.Float32BufferAttribute(pts, 3));
+  scene.add(new THREE.LineSegments(gridGeo, new THREE.LineBasicMaterial({color:0xff8a8a, transparent:true, opacity:0.5})));
+}
+
+// Surface normal of the terrain at a point (finite differences)
+function terrainNormal(x, z, out){
+  const e = 0.5;
+  const dx = (terrainHeight(x + e, z) - terrainHeight(x - e, z)) / (2 * e);
+  const dz = (terrainHeight(x, z + e) - terrainHeight(x, z - e)) / (2 * e);
+  return out.set(-dx, 1, -dz).normalize();
 }
 
 // Craft box in sparrow-local units, measured from the loaded model around the pivot:
@@ -738,10 +764,13 @@ function animate(){
     // Destabilizers held (or tabbed out): manual attitude, camera does not steer
     window.sparrowFollowOrientation.copy(orientation);
   } else if(clearanceNow < GROUND_ALIGN_DIST) {
-    // Near ground: level out toward the camera's heading only (no pitch), keep it flat on the roof
+    // Near ground: lie on the surface. Heading comes from the camera, up from the terrain normal,
+    // so the sparrow sits flush on a ramp instead of floating level.
     const gEuler = new THREE.Euler().setFromQuaternion(window.gimbalOrientation, 'YXZ');
-    const levelHeading = new THREE.Quaternion().setFromEuler(new THREE.Euler(0, gEuler.y, 0, 'YXZ'));
-    window.sparrowFollowOrientation.slerp(levelHeading, alignStep(PHYS.groundAlignRate));
+    const headingQ = new THREE.Quaternion().setFromEuler(new THREE.Euler(0, gEuler.y, 0, 'YXZ'));
+    terrainNormal(pos.x, pos.z, _groundNormal);
+    _alignQ.setFromUnitVectors(UP_AXIS, _groundNormal).multiply(headingQ);
+    window.sparrowFollowOrientation.slerp(_alignQ, alignStep(PHYS.groundAlignRate));
     orientation.copy(window.sparrowFollowOrientation);
   } else {
     // IN AIR: same heading chase rate as the ground, but yaw only: a world-Y rotation leaves
