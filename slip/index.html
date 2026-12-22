@@ -148,7 +148,6 @@ const PHYS = {
   camToSparrowSlerp: 1.5,      // Sparrow aims to camera when free-cam active
   shiftGracePeriod: 0.15,      // Grace period in seconds before destabilizers turn off
   angVelDecay: 1.5,            // 1/s: coast-down of rotation when destabilizers are off (~0.67 s time constant)
-  angVelInputRate: 3.0,        // 1/s: how fast holding a tilt key spools up to the target spin
   groundFriction: 1.6,         // 1/s: repulsor drag, scaled by how deep the craft sits in the hover band
   hoverBand: 1.0,              // units: ground-effect repulsor reach above the roof
   hoverLift: 20.0,             // units/s^2: max repulsor lift at zero clearance (must exceed gravity)
@@ -355,14 +354,6 @@ let cameraFollowSpeed = 0.005; // Lerp speed for camera follow-with-delay (0=ins
 let sparrowOrientationLag = 0.05;  // How slowly sparrow catches up to gimbal orientation (lower = more lag, slower reset)
 let smoothedCamTarget = new THREE.Vector3();
 
-// Destabilizer input hold tracking — for acceleration effect
-let tiltInputHoldTimes = {
-  tiltF: 0,  // W hold time (pitch up)
-  tiltB: 0,  // S hold time (pitch down)
-  tiltL: 0,  // A hold time (roll left)
-  tiltR: 0   // D hold time (roll right)
-};
-// MAX_TILT_ACCELERATION is now a mutable global (see above) for UI slider control
 // ============================================================================
 // Keyboard input state tracker
 const input = {
@@ -409,10 +400,10 @@ const keyDownMap = {
 
 // Key up handlers: release input state
 const keyUpMap = {
-  'KeyW': ()=> { input.moveF = false; input.tiltF = false; tiltInputHoldTimes.tiltF = 0; },
-  'KeyS': ()=> { input.moveB = false; input.tiltB = false; tiltInputHoldTimes.tiltB = 0; },
-  'KeyD': ()=> { input.moveL = false; input.tiltL = false; tiltInputHoldTimes.tiltL = 0; },
-  'KeyA': ()=> { input.moveR = false; input.tiltR = false; tiltInputHoldTimes.tiltR = 0; },
+  'KeyW': ()=> { input.moveF = false; input.tiltF = false; },
+  'KeyS': ()=> { input.moveB = false; input.tiltB = false; },
+  'KeyD': ()=> { input.moveL = false; input.tiltL = false; },
+  'KeyA': ()=> { input.moveR = false; input.tiltR = false; },
   'ShiftLeft': ()=> { destabilizers = false; resetTiltInputs(); destReleasedAt = performance.now()/1000; },
   'ShiftRight': ()=> { destabilizers = false; resetTiltInputs(); destReleasedAt = performance.now()/1000; },
   'Space': ()=> input.upThrust = false
@@ -421,11 +412,6 @@ const keyUpMap = {
 // Reset all tilt inputs (used when destabilizers released)
 function resetTiltInputs(){
   input.tiltF = input.tiltB = input.tiltL = input.tiltR = false;
-  // Also reset hold times so rotation speed resets on key release
-  tiltInputHoldTimes.tiltF = 0;
-  tiltInputHoldTimes.tiltB = 0;
-  tiltInputHoldTimes.tiltL = 0;
-  tiltInputHoldTimes.tiltR = 0;
   // Note: angular velocities are NOT reset here, allowing inertia to continue and decay naturally
 }
 
@@ -631,7 +617,6 @@ function animate(){
     const frameYaw = new THREE.Quaternion().setFromAxisAngle(UP_AXIS, angularVelocityY * dt);
     orientation.multiply(frameYaw);
   }
-  const angWind = Math.exp(-PHYS.angVelInputRate * dt);
   const alignStep = (rate) => 1 - Math.exp(-rate * dt);
 
   const clearanceNow = groundClearance(pos, orientation);
@@ -680,42 +665,14 @@ function animate(){
     if(input.tiltL) rollInput += 1;   // A = roll left
     if(input.tiltR) rollInput -= 1;   // D = roll right
 
-    // Update hold times for acceleration effect
+    // Full spin rate on the press frame: no hold-time ramp and no spool-up. Release coasts via angDamp.
     if(Math.abs(pitchInput) > 0.001){
-      // Accumulate hold time based on which pitch input is active
-      if(input.tiltF) tiltInputHoldTimes.tiltF += dt;
-      if(input.tiltB) tiltInputHoldTimes.tiltB += dt;
-    } else {
-      tiltInputHoldTimes.tiltF = 0;
-      tiltInputHoldTimes.tiltB = 0;
-    }
-
-    if(Math.abs(rollInput) > 0.001){
-      // Accumulate hold time based on which roll input is active
-      if(input.tiltL) tiltInputHoldTimes.tiltL += dt;
-      if(input.tiltR) tiltInputHoldTimes.tiltR += dt;
-    } else {
-      tiltInputHoldTimes.tiltL = 0;
-      tiltInputHoldTimes.tiltR = 0;
-    }
-
-    // Calculate acceleration multiplier based on hold time (0.5 sec to reach full speed)
-    // Starts at MAX_TILT_ACCELERATION, ramps up to 1.0x over 0.5 seconds
-    const pitchHoldTime = Math.max(tiltInputHoldTimes.tiltF, tiltInputHoldTimes.tiltB);
-    const pitchAccel = MAX_TILT_ACCELERATION + (Math.min(pitchHoldTime / 0.1, 1.0) * (1.0 - MAX_TILT_ACCELERATION));
-
-    const rollHoldTime = Math.max(tiltInputHoldTimes.tiltL, tiltInputHoldTimes.tiltR);
-    const rollAccel = MAX_TILT_ACCELERATION + (Math.min(rollHoldTime / 0.1, 1.0) * (1.0 - MAX_TILT_ACCELERATION));
-
-    // Pitch with inertia: exponential approach to the target spin rate (dt scaled)
-    if(Math.abs(pitchInput) > 0.001){
-      angularVelocityX += (pitchInput * PITCH_SPEED * pitchAccel - angularVelocityX) * (1 - angWind);
+      angularVelocityX = pitchInput * PITCH_SPEED;
     } else {
       angularVelocityX *= angDamp;
     }
-    // Roll with inertia: exponential approach to the target spin rate (dt scaled)
     if(Math.abs(rollInput) > 0.001){
-      angularVelocityZ += (rollInput * ROLL_SPEED * rollAccel - angularVelocityZ) * (1 - angWind);
+      angularVelocityZ = rollInput * ROLL_SPEED;
     } else {
       angularVelocityZ *= angDamp;
     }
