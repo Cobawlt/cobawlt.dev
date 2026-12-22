@@ -13,7 +13,7 @@
     max-width:480px;box-shadow:0 8px 28px rgba(0,0,0,0.12);
     z-index: 10;
   }
-  
+
   /* Hides the slider rows while keeping the data/IDs available for the script */
   .param, .model-controls { display: none !important; }
 
@@ -28,7 +28,7 @@
 <canvas id="canvas"></canvas>
 <div id="overlay">
   <div class="big">i cant help but notice cobwalt is flying</div>
-  
+
   <div class="param"><input id="boostRange" type="range" value="60"></div>
   <div class="param"><input id="dodgeRange" type="range" value="100"></div>
   <div class="param"><input id="gravRange" type="range" value="9.81"></div>
@@ -92,15 +92,18 @@
 </div>
 <footer> </footer>
 
-<script src="https://cdn.jsdelivr.net/npm/three@0.158.0/build/three.min.js"></script>
 <script type="importmap">
   {
     "imports": {
-      "three": "https://cdn.jsdelivr.net/npm/three@0.158.0/build/three.module.js"
+      "three": "https://cdn.jsdelivr.net/npm/three@0.158.0/build/three.module.js",
+      "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.158.0/examples/jsm/"
     }
   }
 </script>
-<script>
+<script type="module">
+import * as THREE from 'three';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+window.THREE = THREE; // classic second script + console debugging use the global
 // ============================================================================
 // ERROR HANDLING
 // ============================================================================
@@ -116,7 +119,7 @@ window.addEventListener('unhandledrejection', function(e){
 console.log('script start');
 const statusInit = document.getElementById('loadStatus'); if(statusInit) statusInit.textContent = 'Model: script started';
 let angularVelocityX = 0; // Pitch angular velocity (with inertia)
-let angularVelocityY = 0; // Yaw angular velocity (with inertia)  
+let angularVelocityY = 0; // Yaw angular velocity (with inertia)
 let angularVelocityZ = 0; // Tracks the "spin" momentum for dodges
 
 // ============================================================================
@@ -125,7 +128,7 @@ let angularVelocityZ = 0; // Tracks the "spin" momentum for dodges
 // All tunable parameters for flight physics, control responsiveness, and stabilization
 const PHYS = {
   boostAccel: 100.0,           // Right-click boost acceleration (forward)
-  dodgeImpulse: 40.0,          // Q/E dodge impulse magnitude
+  dodgeImpulse: 14.0,          // Q/E dodge impulse magnitude (m/s lateral shove)
   gravity: 14,                 // Downward acceleration (world units/sec²)
   upThrust: 36.0,              // Space key upward thrust
   horizAccel: 42.0,            // WASD horizontal acceleration (when destabilizers OFF)
@@ -143,8 +146,15 @@ const PHYS = {
   sideAlignSpeed: 0.0006,        // Side-facing alignment slerp factor (when moving)
   sideAlignMinSpeed: 0.5,      // Min speed to trigger side-facing alignment
   camToSparrowSlerp: 1.5,      // Sparrow aims to camera when free-cam active
-  shiftGracePeriod: 0.15       // Grace period in seconds before destabilizers turn off
-  
+  shiftGracePeriod: 0.15,      // Grace period in seconds before destabilizers turn off
+  angVelDecay: 3.0,            // 1/s: angular velocity damping, applied via dt so handling is fps independent
+  groundRestY: 1.0,            // Pivot height when the craft's belly rests on the roof (y=0)
+  groundFriction: 1.6,         // 1/s: horizontal drag while touching the roof
+  groundAlignRate: 0.6,        // 1/s: gimbal leveling rate near the roof (matches old 0.01/frame at 60 Hz)
+  airYawAlignRate: 0.8,        // 1/s: how fast the nose follows camera yaw in air (old 0.0005/frame took ~33 s)
+  dodgeCarve: 0.10,            // radians: dodge turns horizontal velocity toward the dodge side
+  dodgeYawKick: 1.2            // rad/s: yaw spin added by a dodge
+
 };
 
 // Mutable globals for UI slider updates — these get modified by slider inputs
@@ -272,46 +282,10 @@ window.lastLoadedModel = window.lastLoadedModel || null;
 async function loadExternalModel(){
   const status = document.getElementById('loadStatus');
   try {
-    // Try dynamic import of loaders from CDN first, fall back to THREE globals
-    let MTLLoader, OBJLoader;
-    try {
-      const mod1 = await import('https://cdn.jsdelivr.net/npm/three@0.158.0/examples/jsm/loaders/MTLLoader.js');
-      const mod2 = await import('https://cdn.jsdelivr.net/npm/three@0.158.0/examples/jsm/loaders/OBJLoader.js');
-      MTLLoader = mod1.MTLLoader; OBJLoader = mod2.OBJLoader;
-    } catch(e) {
-      // Fallback: use THREE global loaders if modules not available
-      if(typeof THREE !== 'undefined' && THREE.MTLLoader && THREE.OBJLoader) {
-        MTLLoader = THREE.MTLLoader; OBJLoader = THREE.OBJLoader;
-      } else {
-        throw new Error('Loaders not available');
-      }
-    }
-    
-    status.textContent = 'Model: loading MTL...';
-    const mtl = new MTLLoader(); mtl.setCrossOrigin('');
-    
-    // Try loading MTL; if it fails, fall back to OBJ-only
-    try {
-      const materials = await new Promise((res, rej) => mtl.load('models/Sparrow.mtl', res, null, rej));
-      materials.preload();
-      status.textContent = 'Model: loading OBJ...';
-      const obj = await new Promise((res, rej) => {
-        const objL = new OBJLoader(); objL.setMaterials(materials);
-        objL.load('models/Sparrow.obj', res, null, rej);
-      });
-      applyModelTransforms(obj);
-      status.textContent = 'Model: good :)';
-    } catch(e) {
-      // MTL load failed: attempt OBJ-only (no materials)
-      console.warn('MTL failed, loading OBJ-only:', e.message);
-      status.textContent = 'Model: loading OBJ-only...';
-      const obj = await new Promise((res, rej) => {
-        const objL = new OBJLoader();
-        objL.load('models/Sparrow.obj', res, null, rej);
-      });
-      applyModelTransforms(obj);
-      status.textContent = 'Model: loaded (no materials)';
-    }
+    status.textContent = 'Model: loading...';
+    const gltf = await new Promise((res, rej) => new GLTFLoader().load('models/Sparrow.glb', res, null, rej));
+    applyModelTransforms(gltf.scene);
+    status.textContent = 'Model: good :)';
   } catch(e) {
     console.error('Model load failed:', e);
     status.textContent = 'Model: load failed - ' + e.message;
@@ -321,26 +295,30 @@ async function loadExternalModel(){
 // Apply transforms and attach loaded model to scene
 function applyModelTransforms(obj){
   // Setup mesh properties for shadows
-  obj.traverse(c => { if(c.isMesh) { c.castShadow = true; c.receiveShadow = true; } });
-  
+  obj.traverse(c => { if(c.isMesh) {
+    c.castShadow = true; c.receiveShadow = true;
+    // GLB stores no normals; flat shading reconstructs them per face (matches the old OBJ look)
+    if(c.material) { c.material.flatShading = true; c.material.needsUpdate = true; }
+  } });
+
   // Auto-scale model based on bounding box
   const box = new THREE.Box3().setFromObject(obj);
   const size = new THREE.Vector3(); box.getSize(size);
   const maxDim = Math.max(size.x, size.y, size.z) || 1;
   const s = 2.5 / maxDim;
   obj.scale.setScalar(s);
-  
+
   // Correct model orientation (assuming OBJ is pointing along different axis)
   obj.rotation.set(0, 0, 0);
   obj.rotateY(-Math.PI/2); obj.rotateZ(Math.PI/2);
-  
+
   // Attach to sparrow physics pivot so it moves with flight
   obj.position.set(0, 0, 0);
   window.sparrow.add(obj);
-  
+
   // Hide procedural meshes so only loaded model shows
   if(window.sparrowParts) { for(const k in window.sparrowParts) { try{ window.sparrowParts[k].visible = false; }catch(_){} } }
-  
+
   // Store reference and initialize UI controls
   window.lastLoadedModel = obj;
   try { if(typeof captureModelBasis === 'function') captureModelBasis(obj); } catch(e){}
@@ -407,9 +385,8 @@ const keyDownMap = {
   'KeyS': ()=> { input.moveB = true; if(destabilizers) input.tiltB = true; },
   'KeyD': ()=> { input.moveL = true; if(destabilizers) input.tiltL = true; },
   'KeyA': ()=> { input.moveR = true; if(destabilizers) input.tiltR = true; },
-  'ShiftLeft': ()=> { 
-    destabilizers = true; 
-    destText.textContent = 'ON'; 
+  'ShiftLeft': ()=> {
+    destabilizers = true;
     destReleasedAt = null;
     // IMMEDIATE SWAP: If keys are already held, convert them to tilts now
     if(input.moveF) input.tiltF = true;
@@ -417,9 +394,8 @@ const keyDownMap = {
     if(input.moveL) input.tiltL = true;
     if(input.moveR) input.tiltR = true;
   },
-  'ShiftRight': ()=> { 
-    destabilizers = true; 
-    destText.textContent = 'ON'; 
+  'ShiftRight': ()=> {
+    destabilizers = true;
     destReleasedAt = null;
     if(input.moveF) input.tiltF = true;
     if(input.moveB) input.tiltB = true;
@@ -437,8 +413,8 @@ const keyUpMap = {
   'KeyS': ()=> { input.moveB = false; input.tiltB = false; tiltInputHoldTimes.tiltB = 0; },
   'KeyD': ()=> { input.moveL = false; input.tiltL = false; tiltInputHoldTimes.tiltL = 0; },
   'KeyA': ()=> { input.moveR = false; input.tiltR = false; tiltInputHoldTimes.tiltR = 0; },
-  'ShiftLeft': ()=> { destabilizers = false; destText.textContent = 'OFF'; resetTiltInputs(); destReleasedAt = performance.now()/1000; },
-  'ShiftRight': ()=> { destabilizers = false; destText.textContent = 'OFF'; resetTiltInputs(); destReleasedAt = performance.now()/1000; },
+  'ShiftLeft': ()=> { destabilizers = false; resetTiltInputs(); destReleasedAt = performance.now()/1000; },
+  'ShiftRight': ()=> { destabilizers = false; resetTiltInputs(); destReleasedAt = performance.now()/1000; },
   'Space': ()=> input.upThrust = false
 };
 
@@ -530,21 +506,20 @@ function triggerDodge(side){
   const now = performance.now() / 1000;
   if(now - lastDodgeTime < DODGE_COOLDOWN) return;
   lastDodgeTime = now;
-  
+
   const q = orientation.clone();
   const right = new THREE.Vector3(1,0,0).applyQuaternion(q).normalize();
-  const forward = new THREE.Vector3(0,0,1).applyQuaternion(q).normalize();
   let dir = (side === 'right') ? right.clone() : right.clone().negate();
-  
+
   // 1. Primary Shove
   vel.add(dir.multiplyScalar(DODGE_IMPULSE));
 
-  // 2. Centripetal Force (The Arc)
-  const curveStrength = 0.025;
-  const centripetalDir = new THREE.Vector3().crossVectors(vel, forward).normalize();
-  if (side === 'right') centripetalDir.negate();
-  vel.add(centripetalDir.multiplyScalar(vel.length() * curveStrength));
+  // 2. Carve: turn horizontal velocity toward the dodge side, and yaw the craft into it
+  const sign = (side === 'right') ? 1 : -1;
+  vel.applyAxisAngle(UP_AXIS, sign * PHYS.dodgeCarve);
+  angularVelocityY += sign * PHYS.dodgeYawKick;
 }
+const UP_AXIS = new THREE.Vector3(0, 1, 0);
 
 
 // ============================================================================
@@ -567,6 +542,9 @@ function lookRotation(forward, up){
 const fpsEl = document.getElementById('fps');
 const speedEl = document.getElementById('speed');
 const heightEl = document.getElementById('height');
+const posXEl = document.getElementById('posX'), posYEl = document.getElementById('posY'), posZEl = document.getElementById('posZ');
+const facingEl = document.getElementById('facingDir');
+let lastHudT = -1, destShown = null;
 const boostRange = document.getElementById('boostRange');
 const dodgeRange = document.getElementById('dodgeRange');
 const gravRange = document.getElementById('gravRange');
@@ -603,6 +581,8 @@ if(yawSpeedRange) yawSpeedRange.addEventListener('input', ()=> updateYawSpeed(ya
 // ============================================================================
 // MAIN ANIMATION LOOP
 // ============================================================================
+const X_AXIS = new THREE.Vector3(1, 0, 0);
+const Z_AXIS = new THREE.Vector3(0, 0, 1);
 let lastT = performance.now()/1000;
 let fpsTimer = performance.now();
 let frameCount = 0;
@@ -613,7 +593,7 @@ function animate(){
   let dt = Math.min(0.033, t - lastT);  // Cap delta to 33ms to prevent huge jumps
   lastT = t;
   frameCount++;
-  
+
   // Update FPS display every 0.5 seconds (only if element present)
   if(t - fpsTimer >= 0.5){
     if(fpsEl) fpsEl.textContent = Math.round((frameCount / (t - fpsTimer)));
@@ -633,32 +613,34 @@ function animate(){
   }
   // No "else" block means the camera orientation remains static if not locked
   window.gimbalOrientation.normalize();
-  // ELSE: If window is blurred (tabbed out), we do nothing. 
+  // ELSE: If window is blurred (tabbed out), we do nothing.
   // window.gimbalOrientation stays at its last value, freezing the camera.
 
   window.gimbalOrientation.normalize();
 
-// ========== SPARROW ANGULAR VELOCITY PHYSICS (Pitch, Roll, Yaw with inertia) =========
+// ========== SPARROW ANGULAR VELOCITY PHYSICS (Pitch, Roll, Yaw with inertia) ==========
+  // Exponential damping from dt: same feel at 60, 144 and 240 Hz
+  const angDamp = Math.exp(-PHYS.angVelDecay * dt);
   // Apply pitch rotation (around X axis)
   if (Math.abs(angularVelocityX) > 0.01) {
-    const framePitch = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(1, 0, 0), angularVelocityX * dt);
+    const framePitch = new THREE.Quaternion().setFromAxisAngle(X_AXIS, angularVelocityX * dt);
     orientation.multiply(framePitch);
-    angularVelocityX *= 0.985; // Friction decay
   }
-  
   // Apply roll rotation (around Z axis)
   if (Math.abs(angularVelocityZ) > 0.01) {
-    const frameRoll = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 0, 1), angularVelocityZ * dt);
+    const frameRoll = new THREE.Quaternion().setFromAxisAngle(Z_AXIS, angularVelocityZ * dt);
     orientation.multiply(frameRoll);
-    angularVelocityZ *= 0.985; // Friction decay
   }
-  
   // Apply yaw rotation (around Y axis)
   if (Math.abs(angularVelocityY) > 0.01) {
-    const frameYaw = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), angularVelocityY * dt);
+    const frameYaw = new THREE.Quaternion().setFromAxisAngle(UP_AXIS, angularVelocityY * dt);
     orientation.multiply(frameYaw);
-    angularVelocityY *= 0.985; // Friction decay
   }
+  angularVelocityX *= angDamp;
+  angularVelocityY *= angDamp;
+  angularVelocityZ *= angDamp;
+  const alignStep = (rate) => 1 - Math.exp(-rate * dt);
+
 
   const distFromGround = pos.y - 0.0;
   const isDestabilizing = destabilizers || (destReleasedAt && (t - destReleasedAt < PHYS.shiftGracePeriod));
@@ -675,24 +657,25 @@ function animate(){
       window.sparrowFollowOrientation.copy(orientation);
     } else if(distFromGround < 1.2) {
       // Near ground: Keep auto-leveling active
-      window.sparrowFollowOrientation.slerp(window.gimbalOrientation, 0.01);
+      window.sparrowFollowOrientation.slerp(window.gimbalOrientation, alignStep(PHYS.groundAlignRate));
       orientation.copy(window.sparrowFollowOrientation);
     } else {
       // IN AIR (below 2m): Only follow Camera Yaw (Left/Right)
       const gEuler = new THREE.Euler().setFromQuaternion(window.gimbalOrientation, 'YXZ');
       const yawOnly = new THREE.Quaternion().setFromEuler(new THREE.Euler(0, gEuler.y, 0, 'YXZ'));
-      
-      // Use a very weak slerp (0.0005) so the nose points forward 
-      // but doesn't force the sparrow to "snap" level
-      orientation.slerp(yawOnly, 0.0005);
+
+      // Weak slerp so the nose points forward without forcing the sparrow to "snap" level
+      orientation.slerp(yawOnly, alignStep(PHYS.airYawAlignRate));
     }
   }
 
   // ========== DESTABILIZER CONTROLS (pitch and roll on sparrow for slipstreaming) ==========
+  if(destShown !== isDestabilizing){
+    destShown = isDestabilizing;
+    destText.textContent = destShown ? 'ON' : 'OFF';
+    destText.style.color = destShown ? '#ff3d3d' : '';
+  }
   if(isDestabilizing){
-    // Update text color to indicate active grace period
-    destText.textContent = 'ON';
-    destText.style.color = '#ff3d3d';
 
     // WASD applies pitch/roll directly to sparrow when destabilizers active
     let pitchInput = 0;
@@ -701,7 +684,7 @@ function animate(){
     let rollInput = 0;
     if(input.tiltL) rollInput += 1;   // A = roll left
     if(input.tiltR) rollInput -= 1;   // D = roll right
-    
+
     // Update hold times for acceleration effect
     if(Math.abs(pitchInput) > 0.001){
       // Accumulate hold time based on which pitch input is active
@@ -711,7 +694,7 @@ function animate(){
       tiltInputHoldTimes.tiltF = 0;
       tiltInputHoldTimes.tiltB = 0;
     }
-    
+
     if(Math.abs(rollInput) > 0.001){
       // Accumulate hold time based on which roll input is active
       if(input.tiltL) tiltInputHoldTimes.tiltL += dt;
@@ -720,31 +703,23 @@ function animate(){
       tiltInputHoldTimes.tiltL = 0;
       tiltInputHoldTimes.tiltR = 0;
     }
-    
+
     // Calculate acceleration multiplier based on hold time (0.5 sec to reach full speed)
     // Starts at MAX_TILT_ACCELERATION, ramps up to 1.0x over 0.5 seconds
     const pitchHoldTime = Math.max(tiltInputHoldTimes.tiltF, tiltInputHoldTimes.tiltB);
     const pitchAccel = MAX_TILT_ACCELERATION + (Math.min(pitchHoldTime / 0.1, 1.0) * (1.0 - MAX_TILT_ACCELERATION));
-    
+
     const rollHoldTime = Math.max(tiltInputHoldTimes.tiltL, tiltInputHoldTimes.tiltR);
     const rollAccel = MAX_TILT_ACCELERATION + (Math.min(rollHoldTime / 0.1, 1.0) * (1.0 - MAX_TILT_ACCELERATION));
-    
-    // Pitch with inertia: apply impulses that accumulate to angular velocity
+
+    // Pitch with inertia: exponential approach to the target spin rate (dt scaled)
     if(Math.abs(pitchInput) > 0.001){
-      // Apply continuous impulse - accumulates each frame independent of dt
-      const pitchImpulse = pitchInput * PITCH_SPEED * pitchAccel * 0.016;
-      angularVelocityX += pitchImpulse;
+      angularVelocityX += pitchInput * PITCH_SPEED * pitchAccel * (1 - angDamp);
     }
-    
-    // Roll with inertia: apply impulses that accumulate to angular velocity
+    // Roll with inertia: exponential approach to the target spin rate (dt scaled)
     if(Math.abs(rollInput) > 0.001){
-      // Apply continuous impulse - accumulates each frame independent of dt
-      const rollImpulse = rollInput * ROLL_SPEED * rollAccel * 0.016;
-      angularVelocityZ += rollImpulse;
+      angularVelocityZ += rollInput * ROLL_SPEED * rollAccel * (1 - angDamp);
     }
-  } else {
-    destText.textContent = 'OFF';
-    destText.style.color = '';
   }
 
   // ========== PHYSICS: Forces and velocity update ==========
@@ -773,7 +748,7 @@ function animate(){
     if(input.moveB) horizAccelForce.add(camForward.clone().negate());
     if(input.moveR) horizAccelForce.add(camRight);
     if(input.moveL) horizAccelForce.add(camRight.clone().negate());
-    
+
     if(horizAccelForce.lengthSq() > 0.0001){
       horizAccelForce.normalize();
       horizAccelForce.multiplyScalar(HORIZONTAL_ACCEL * dt);
@@ -804,7 +779,8 @@ function animate(){
   // ========== GROUND ALIGNMENT (when near floor) ==========
   // Aligns gimbal orientation parallel to ground while preserving forward direction
   const groundY = 0.0;
-  const dist = pos.y - groundY;
+  const restY = PHYS.groundRestY; // pivot height with the belly on the roof
+  const dist = pos.y - restY;
   if(dist < GROUND_ALIGN_DIST){
     // Compute forward projected onto ground plane
     const forwardVec = new THREE.Vector3(0,0,1).applyQuaternion(window.gimbalOrientation).clone();
@@ -813,11 +789,13 @@ function animate(){
     forwardVec.normalize();
     // Build target quaternion with ground-up normal
     const targetQ = lookRotation(forwardVec, new THREE.Vector3(0,1,0));
-    window.gimbalOrientation.slerp(targetQ, GROUND_ALIGN_SLERP);
-    // Friction with ground: slow downward velocity and clamp below ground
-    if(pos.y < 1.0){
-      pos.y = 1.0;
-      if(vel.y < -0.5) vel.y = Math.max(-0.5, -vel.y * 0.08);
+    window.gimbalOrientation.slerp(targetQ, alignStep(PHYS.groundAlignRate));
+    // Roof contact: rest on the surface, kill downward speed (no bounce), rub off horizontal speed
+    if(pos.y <= restY + 0.001){
+      pos.y = restY;
+      if(vel.y < 0) vel.y = 0;
+      const f = Math.exp(-PHYS.groundFriction * dt);
+      vel.x *= f; vel.z *= f;
     }
   }
 
@@ -831,46 +809,48 @@ function animate(){
   const gimbalForwardVec = new THREE.Vector3(0,0,1).applyQuaternion(window.gimbalOrientation).normalize();
   const gimbalOffset = gimbalForwardVec.clone().multiplyScalar(gimbalDistanceOffset);
   gimbalOffset.y = 1;  // Gimbal sits on top of sparrow
-  window.gimbalSphere.position.copy(pos).add(gimbalOffset);  
-  
+  window.gimbalSphere.position.copy(pos).add(gimbalOffset);
+
   // Store current position for next frame's velocity calculation
   prevPos.copy(pos);
   // ========== CAMERA FOLLOW GIMBAL ==========
   // Camera position stays behind gimbal sphere and faces its direction
   const gimbalPos = window.gimbalSphere.position;
-  
+
   // Position camera behind the gimbal, offset backwards from its facing direction
   const followDistance = 15;  // Distance behind the sphere
   const cameraOffset = gimbalForwardVec.clone().multiplyScalar(-followDistance);
   cameraOffset.y += 3;  // Slightly above the sphere
   camera.position.copy(gimbalPos).add(cameraOffset);
-  
+
   // Camera looks in the same direction the sphere is facing (far ahead point)
   const cameraLookTarget = gimbalPos.clone().addScaledVector(gimbalForwardVec, 100);
-  
+
   // Point camera forward
   camera.lookAt(cameraLookTarget);
-  
+
   // Ensure camera up is world up
   camera.up.set(0, 1, 0);
-  
+
   // Prevent camera from clipping into the ground
   const minCameraHeight = 0.5;
   if(camera.position.y < groundY + minCameraHeight){
     camera.position.y = groundY + minCameraHeight;
   }
 
-  // Update UI displays
-  speedEl.textContent = vel.length().toFixed(1);
-  heightEl.textContent = pos.y.toFixed(1);
-  
-  // Update position and facing direction for debugging
-  document.getElementById('posX').textContent = pos.x.toFixed(2);
-  document.getElementById('posY').textContent = pos.y.toFixed(2);
-  document.getElementById('posZ').textContent = pos.z.toFixed(2);
-  const facingVector = new THREE.Vector3(0, 0, 1).applyQuaternion(orientation).normalize();
-  document.getElementById('facingDir').textContent = `${facingVector.x.toFixed(2)}, ${facingVector.y.toFixed(2)}, ${facingVector.z.toFixed(2)}`;
   renderer.render(scene, camera);
+
+  // Update UI displays at 10 Hz (DOM text writes were costing more than the physics)
+  if(t - lastHudT >= 0.1){
+    lastHudT = t;
+    speedEl.textContent = vel.length().toFixed(1);
+    heightEl.textContent = Math.max(0, pos.y - PHYS.groundRestY).toFixed(1);
+    posXEl.textContent = pos.x.toFixed(2);
+    posYEl.textContent = pos.y.toFixed(2);
+    posZEl.textContent = pos.z.toFixed(2);
+    const facingVector = new THREE.Vector3(0, 0, 1).applyQuaternion(orientation).normalize();
+    facingEl.textContent = `${facingVector.x.toFixed(2)}, ${facingVector.y.toFixed(2)}, ${facingVector.z.toFixed(2)}`;
+  }
 }
 
 // ============================================================================
