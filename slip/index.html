@@ -129,8 +129,8 @@ let angularVelocityZ = 0; // Tracks the "spin" momentum for dodges
 const PHYS = {
   boostAccel: 100.0,           // Right-click boost acceleration (forward)
   dodgeImpulse: 22.0,          // Q/E dodge impulse magnitude (m/s along the sparrow's local side axis)
-  gravity: 14,                 // Downward acceleration (world units/sec²)
-  upThrust: 36.0,              // Space key upward thrust
+  gravity: 24,                 // Downward acceleration (world units/sec²)
+  upThrust: 46.0,              // Space key upward thrust (keeps the same climb rate at the heavier gravity)
   horizAccel: 42.0,            // WASD horizontal acceleration (when destabilizers OFF)
   airDrag: 10.0,               // Air resistance damping factor
   maxSpeed: 200.0,             // Speed limiter cap
@@ -148,9 +148,11 @@ const PHYS = {
   camToSparrowSlerp: 1.5,      // Sparrow aims to camera when free-cam active
   shiftGracePeriod: 0.15,      // Grace period in seconds before destabilizers turn off
   angVelDecay: 1.5,            // 1/s: coast-down of rotation when destabilizers are off (~0.67 s time constant)
+  tiltStart: 0.30,             // fraction of full spin rate applied on the press frame
+  tiltRamp: 0.40,              // seconds of hold to reach full spin rate
   groundFriction: 1.6,         // 1/s: repulsor drag, scaled by how deep the craft sits in the hover band
   hoverBand: 1.0,              // units: ground-effect repulsor reach above the roof
-  hoverLift: 20.0,             // units/s^2: max repulsor lift at zero clearance (must exceed gravity)
+  hoverLift: 34.0,             // units/s^2: max repulsor lift at zero clearance (must exceed gravity; rest hover = hoverBand*(1-g/hoverLift) ~ 0.3)
   groundAlignRate: 2.0,        // 1/s: sparrow heading chase rate, same on the ground and in the air
   mouseMaxPitch: 1.2           // rad: camera look up/down clamp (~69 degrees)
 
@@ -355,6 +357,9 @@ let sparrowOrientationLag = 0.05;  // How slowly sparrow catches up to gimbal or
 let smoothedCamTarget = new THREE.Vector3();
 
 // ============================================================================
+// Destabilizer hold timers: spin starts at tiltStart x target and ramps to full over tiltRamp seconds
+const tiltHold = { tiltF: 0, tiltB: 0, tiltL: 0, tiltR: 0 };
+
 // Keyboard input state tracker
 const input = {
   boost:false,    // Right-click: continuous forward acceleration
@@ -400,10 +405,10 @@ const keyDownMap = {
 
 // Key up handlers: release input state
 const keyUpMap = {
-  'KeyW': ()=> { input.moveF = false; input.tiltF = false; },
-  'KeyS': ()=> { input.moveB = false; input.tiltB = false; },
-  'KeyD': ()=> { input.moveL = false; input.tiltL = false; },
-  'KeyA': ()=> { input.moveR = false; input.tiltR = false; },
+  'KeyW': ()=> { input.moveF = false; input.tiltF = false; tiltHold.tiltF = 0; },
+  'KeyS': ()=> { input.moveB = false; input.tiltB = false; tiltHold.tiltB = 0; },
+  'KeyD': ()=> { input.moveL = false; input.tiltL = false; tiltHold.tiltL = 0; },
+  'KeyA': ()=> { input.moveR = false; input.tiltR = false; tiltHold.tiltR = 0; },
   'ShiftLeft': ()=> { destabilizers = false; resetTiltInputs(); destReleasedAt = performance.now()/1000; },
   'ShiftRight': ()=> { destabilizers = false; resetTiltInputs(); destReleasedAt = performance.now()/1000; },
   'Space': ()=> input.upThrust = false
@@ -412,6 +417,7 @@ const keyUpMap = {
 // Reset all tilt inputs (used when destabilizers released)
 function resetTiltInputs(){
   input.tiltF = input.tiltB = input.tiltL = input.tiltR = false;
+  tiltHold.tiltF = tiltHold.tiltB = tiltHold.tiltL = tiltHold.tiltR = 0;
   // Note: angular velocities are NOT reset here, allowing inertia to continue and decay naturally
 }
 
@@ -665,15 +671,26 @@ function animate(){
     if(input.tiltL) rollInput += 1;   // A = roll left
     if(input.tiltR) rollInput -= 1;   // D = roll right
 
-    // Full spin rate on the press frame: no hold-time ramp and no spool-up. Release coasts via angDamp.
+    // Immediate response, but the spin rate starts at tiltStart of full and ramps up over tiltRamp
+    // seconds of hold. Release coasts via angDamp.
     if(Math.abs(pitchInput) > 0.001){
-      angularVelocityX = pitchInput * PITCH_SPEED;
+      if(input.tiltF) tiltHold.tiltF += dt; else tiltHold.tiltF = 0;
+      if(input.tiltB) tiltHold.tiltB += dt; else tiltHold.tiltB = 0;
+      const hold = Math.max(tiltHold.tiltF, tiltHold.tiltB);
+      const accel = PHYS.tiltStart + (1 - PHYS.tiltStart) * Math.min(hold / PHYS.tiltRamp, 1);
+      angularVelocityX = pitchInput * PITCH_SPEED * accel;
     } else {
+      tiltHold.tiltF = tiltHold.tiltB = 0;
       angularVelocityX *= angDamp;
     }
     if(Math.abs(rollInput) > 0.001){
-      angularVelocityZ = rollInput * ROLL_SPEED;
+      if(input.tiltL) tiltHold.tiltL += dt; else tiltHold.tiltL = 0;
+      if(input.tiltR) tiltHold.tiltR += dt; else tiltHold.tiltR = 0;
+      const hold = Math.max(tiltHold.tiltL, tiltHold.tiltR);
+      const accel = PHYS.tiltStart + (1 - PHYS.tiltStart) * Math.min(hold / PHYS.tiltRamp, 1);
+      angularVelocityZ = rollInput * ROLL_SPEED * accel;
     } else {
+      tiltHold.tiltL = tiltHold.tiltR = 0;
       angularVelocityZ *= angDamp;
     }
   }
