@@ -145,8 +145,8 @@ const PHYS = {
   horizAccel: 42.0,            // WASD horizontal acceleration (when destabilizers OFF)
   airDrag: 10.0,               // Air resistance damping factor
   maxSpeed: 200.0,             // Speed limiter cap
-  rollSpeed: Math.PI*3.0,          // Roll rate cap with destabilizers (540 deg/s), reached by spinning up
-  pitchSpeed: Math.PI*3.0,         // Pitch rate cap with destabilizers (540 deg/s)
+  rollSpeed: Math.PI*2.8,          // Roll rate cap with destabilizers (504 deg/s), reached by spinning up
+  pitchSpeed: Math.PI*2.8,         // Pitch rate cap with destabilizers (504 deg/s)
   mouseSens: 0.0022,           // Pointer lock mouse sensitivity
   groundAlignDist: 1.2,        // Clearance below which the sparrow levels toward the roof
   groundAlignSlerp: 0.1,      // Ground alignment slerp factor per frame
@@ -577,30 +577,25 @@ const X_AXIS = new THREE.Vector3(1, 0, 0);
 const Z_AXIS = new THREE.Vector3(0, 0, 1);
 const _groundNormal = new THREE.Vector3(), _alignQ = new THREE.Quaternion();
 // ============================================================================
-// TERRAIN: raised 20-unit grid squares with a 45-degree skirt down to the base plane.
-// One deterministic scatter of hills; spacing >= 3 cells so their skirts never overlap.
+// TERRAIN: orderly raised platforms built from whole 20-unit grid cells, each with a
+// 45-degree skirt down to the base plane. Heights are multiples of 4 so the surface grid
+// (sampled every 4 units) hugs every skirt exactly.
 // ============================================================================
 const CELL = 20;
-const HILLS = (() => {
-  let seed = 1337;
-  const rnd = () => (seed = (seed * 1664525 + 1013904223) >>> 0) / 4294967296;
-  const out = [];
-  for(let cx = -8; cx <= 8; cx++) for(let cz = -8; cz <= 8; cz++){
-    if(Math.abs(cx) <= 1 && Math.abs(cz) <= 1) continue;                        // keep spawn flat
-    if(out.some(s => Math.max(Math.abs(s.cx - cx), Math.abs(s.cz - cz)) < 3)) continue;
-    if(rnd() < 0.45) out.push({ cx, cz, x0: cx * CELL, z0: cz * CELL, h: 8 + 4 * Math.floor(rnd() * 4) });
-  }
-  return out;
-})();
-// Terrain height at a world point: plateau over the cell, 45-degree skirt via Chebyshev distance
+const BLOCKS = [
+  { cx: -2, cz: 3, cw: 4, cd: 4, h: 12 },   // main platform straight ahead: 80 x 80, 4 x 4 cells
+  { cx: -1, cz: 4, cw: 2, cd: 2, h: 20 },   // upper tier on the main platform: 40 x 40
+  { cx: -7, cz: 3, cw: 3, cd: 3, h: 8  },   // west platform: 60 x 60, same z range
+  { cx: 4,  cz: 3, cw: 3, cd: 3, h: 8  }    // east platform: 60 x 60, same z range
+].map(b => ({ x0: b.cx * CELL, z0: b.cz * CELL, x1: (b.cx + b.cw) * CELL, z1: (b.cz + b.cd) * CELL, h: b.h }));
+// Terrain height at a world point: flat plateau over the block, 45-degree skirt via Chebyshev
+// distance outside the rectangle (max over blocks so a tier sits on its platform)
 function terrainHeight(x, z){
   let h = 0;
-  for(const s of HILLS){
-    const u = x - s.x0, v = z - s.z0;
-    if(u <= -s.h || u >= CELL + s.h || v <= -s.h || v >= CELL + s.h) continue;
-    const dx = u < 0 ? -u : (u > CELL ? u - CELL : 0);
-    const dz = v < 0 ? -v : (v > CELL ? v - CELL : 0);
-    const hh = s.h - Math.max(dx, dz);
+  for(const b of BLOCKS){
+    const dx = x < b.x0 ? b.x0 - x : (x > b.x1 ? x - b.x1 : 0);
+    const dz = z < b.z0 ? b.z0 - z : (z > b.z1 ? z - b.z1 : 0);
+    const hh = b.h - Math.max(dx, dz);
     if(hh > h) h = hh;
   }
   return h;
@@ -609,8 +604,8 @@ function terrainHeight(x, z){
   const pos = [];
   const quad = (a,b,c,d) => pos.push(...a,...b,...c, ...a,...c,...d);
   const tri = (a,b,c) => pos.push(...a,...b,...c);
-  for(const s of HILLS){
-    const { x0, z0, h } = s, x1 = x0 + CELL, z1 = z0 + CELL;
+  for(const b of BLOCKS){
+    const { x0, z0, x1, z1, h } = b;
     quad([x0,h,z0], [x0,h,z1], [x1,h,z1], [x1,h,z0]);          // plateau top
     quad([x0,h,z1], [x1,h,z1], [x1,0,z1+h], [x0,0,z1+h]);      // +Z skirt
     quad([x0,h,z0], [x1,h,z0], [x1,0,z0-h], [x0,0,z0-h]);      // -Z skirt
@@ -888,17 +883,20 @@ function animate(){
   if(vel.length() > MAX_SPEED) vel.setLength(MAX_SPEED);
 
   // ========== GROUND: hover cushion (forces before the move, so the rest height is fps independent) ==========
-  // Clearance is the lowest corner of the craft box above y=0, so a rolled or pitched sparrow
-  // touches on its wing or nose, not on an invisible belly-height floor.
-  const groundY = 0.0;
+  // Clearance is the lowest corner of the craft box above the terrain, so a rolled or pitched
+  // sparrow touches on its wing or nose, not on an invisible belly-height floor. The repulsor
+  // pushes along the terrain normal, so on a skirt it acts like a suspension and the tangential
+  // speed carries up the slope and off the lip.
   const clearance = groundClearance(pos, orientation);
   if(clearance < PHYS.hoverBand){
     // Ground-effect repulsor: lift rises as clearance falls, damped so it settles instead of bobbing
+    terrainNormal(pos.x, pos.z, _groundNormal);
     const depth = Math.max(0, Math.min(1, 1 - clearance / PHYS.hoverBand));
     const liftEff = PHYS.hoverLift * vScale;   // matches scaled gravity so rest height holds
-    vel.y += liftEff * depth * dt;
-    appliedForce.y += liftEff * depth;
-    vel.y -= vel.y * Math.min(1, 2 * Math.sqrt(liftEff / PHYS.hoverBand) * dt);
+    vel.addScaledVector(_groundNormal, liftEff * depth * dt);
+    appliedForce.addScaledVector(_groundNormal, liftEff * depth);
+    const damp = Math.min(1, 2 * Math.sqrt(liftEff / PHYS.hoverBand) * dt);
+    vel.addScaledVector(_groundNormal, -vel.dot(_groundNormal) * damp);
     const f = Math.exp(-PHYS.groundFriction * depth * dt);
     vel.x *= f; vel.z *= f;
   }
@@ -909,9 +907,13 @@ function animate(){
   // ========== GROUND: hard roof contact ==========
   const clearanceAfter = groundClearance(pos, orientation);
   if(clearanceAfter < 0){
-    // Sit on the surface and drop the inward velocity (no bounce)
-    pos.y -= clearanceAfter;
-    if(vel.y < 0) vel.y = 0;
+    // Slide along the surface: push out along the terrain normal and drop only the velocity
+    // component into the slope (no bounce), so hitting a 45-degree skirt at speed redirects the
+    // horizontal speed upward and launches the craft off the lip
+    terrainNormal(pos.x, pos.z, _groundNormal);
+    pos.addScaledVector(_groundNormal, -clearanceAfter / Math.max(_groundNormal.y, 0.25));
+    const vn = vel.dot(_groundNormal);
+    if(vn < 0) vel.addScaledVector(_groundNormal, -vn);
   }
 
   // Dodge impulses fired between frames count as an applied force on this frame's arrows
