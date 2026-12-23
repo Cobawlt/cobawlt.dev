@@ -31,6 +31,16 @@
 <div id="overlay">
   <div class="big">i cant help but notice cobwalt is flying</div>
   <button id="debugToggle" class="debug-btn" type="button">debug: collision box + forces</button>
+  <div style="margin-top:8px;font-size:12px">
+    <div style="display:flex;align-items:center;gap:6px">
+      <label for="vfpsRange">Virtual FPS</label>
+      <input id="vfpsRange" type="range" min="30" max="200" step="1" value="60" style="flex:1">
+      <span id="vfpsVal" style="min-width:28px;text-align:right">60</span>
+    </div>
+    <div id="vfpsNote" style="color:#052a3a;margin-top:2px">gravity x1.00 (ref 60 fps)</div>
+    <div style="margin-top:6px">Slipstream style: <button id="styleOld" class="debug-btn" type="button">Old</button> <button id="styleNew" class="debug-btn on" type="button">New</button></div>
+    <div id="styleNote" style="color:#052a3a;margin-top:2px"></div>
+  </div>
 
   <div class="param"><input id="boostRange" type="range" value="60"></div>
   <div class="param"><input id="dodgeRange" type="range" value="100"></div>
@@ -151,9 +161,9 @@ const PHYS = {
   camToSparrowSlerp: 1.5,      // Sparrow aims to camera when free-cam active
   shiftGracePeriod: 0.15,      // Grace period in seconds before destabilizers turn off
   angVelDecay: 1.5,            // 1/s: coast-down of rotation when destabilizers are off (~0.67 s time constant)
-  tiltStart: 0.12,             // fraction of full spin rate applied on the press frame
-  tiltRamp: 0.75,              // seconds of hold to reach full spin rate
-  tiltCurve: 2.0,              // ease-in exponent on the hold ramp (2 = quadratic: short taps give fine control)
+  tiltStart: 0.20,             // fraction of full spin rate applied on the press frame
+  tiltRamp: 0.55,              // seconds of hold to reach full spin rate
+  tiltCurve: 1.5,              // ease-in exponent on the hold ramp (short taps stay slow)
   groundFriction: 1.6,         // 1/s: repulsor drag, scaled by how deep the craft sits in the hover band
   hoverBand: 1.0,              // units: ground-effect repulsor reach above the roof
   hoverLift: 26.0,             // units/s^2: max repulsor lift at zero clearance (must exceed gravity; rest hover = hoverBand*(1-g/hoverLift) ~ 0.3)
@@ -161,6 +171,19 @@ const PHYS = {
   mouseMaxPitch: 1.2           // rad: camera look up/down clamp (~69 degrees)
 
 };
+
+// D2 slipstream styles: practice presets for the current patch vs the pre-SRL feel.
+// Values are defaults: the current-patch numbers come from community reports (infinite dodges,
+// faster turn speeds), old-style values are the pre-SRL assumptions; edit here when measured.
+const SLIP_STYLES = {
+  new: { label: 'New (current D2)', dodgeCooldown: 0.25, groundAlignRate: 2.0 },
+  old: { label: 'Old (pre-SRL)',    dodgeCooldown: 1.0,  groundAlignRate: 1.0 }
+};
+let slipStyle = 'new';
+// Virtual FPS: D2 sparrow gravity is framerate-dependent (lower fps = less gravity).
+// Gravity and hover lift scale by virtualFps / 60; everything else is dt based and fps independent.
+const VFPS_REF = 60;
+let virtualFps = 60;
 
 // Mutable globals for UI slider updates — these get modified by slider inputs
 let BOOST_ACCEL = PHYS.boostAccel, DODGE_IMPULSE = PHYS.dodgeImpulse, GRAVITY = PHYS.gravity,
@@ -555,6 +578,33 @@ if(pitchSpeedRange) pitchSpeedRange.addEventListener('input', ()=> updatePitchSp
 if(rollSpeedRange) rollSpeedRange.addEventListener('input', ()=> updateRollSpeed(rollSpeedRange.value));
 if(yawSpeedRange) yawSpeedRange.addEventListener('input', ()=> updateYawSpeed(yawSpeedRange.value));
 
+// Virtual FPS + slipstream style controls
+const vfpsRange = document.getElementById('vfpsRange');
+const vfpsVal = document.getElementById('vfpsVal');
+const vfpsNote = document.getElementById('vfpsNote');
+const styleNote = document.getElementById('styleNote');
+const styleOld = document.getElementById('styleOld');
+const styleNew = document.getElementById('styleNew');
+function applyVirtualFps(v){
+  virtualFps = Math.max(30, Math.min(200, Number(v) || 60));
+  if(vfpsVal) vfpsVal.textContent = String(virtualFps);
+  if(vfpsNote) vfpsNote.textContent = 'gravity x' + (virtualFps / VFPS_REF).toFixed(2) + ' (ref 60 fps)';
+}
+function applyStyle(name){
+  const st = SLIP_STYLES[name] || SLIP_STYLES.new;
+  slipStyle = SLIP_STYLES[name] ? name : 'new';
+  DODGE_COOLDOWN = st.dodgeCooldown;
+  PHYS.groundAlignRate = st.groundAlignRate;
+  if(styleOld) styleOld.classList.toggle('on', slipStyle === 'old');
+  if(styleNew) styleNew.classList.toggle('on', slipStyle === 'new');
+  if(styleNote) styleNote.textContent = 'turn ' + st.groundAlignRate.toFixed(2) + '/s, dodge cooldown ' + st.dodgeCooldown.toFixed(2) + ' s';
+}
+if(vfpsRange) vfpsRange.addEventListener('input', ()=> applyVirtualFps(vfpsRange.value));
+if(styleOld) styleOld.addEventListener('click', ()=> applyStyle('old'));
+if(styleNew) styleNew.addEventListener('click', ()=> applyStyle('new'));
+applyVirtualFps(60);
+applyStyle('new');
+
 // ============================================================================
 // MAIN ANIMATION LOOP
 // ============================================================================
@@ -871,9 +921,10 @@ function animate(){
     appliedForce.y += UP_THRUST;
   }
 
-  // Gravity
-  vel.y -= GRAVITY * dt;
-  appliedForce.y -= GRAVITY;
+  // Gravity (scaled by virtual FPS: D2 sparrow gravity drops at low framerate)
+  const vScale = virtualFps / VFPS_REF;
+  vel.y -= GRAVITY * vScale * dt;
+  appliedForce.y -= GRAVITY * vScale;
 
   // Air drag/resistance
   vel.multiplyScalar(1.0 - Math.min(0.16, AIR_DRAG * dt * 0.08));
@@ -889,9 +940,10 @@ function animate(){
   if(clearance < PHYS.hoverBand){
     // Ground-effect repulsor: lift rises as clearance falls, damped so it settles instead of bobbing
     const depth = Math.max(0, Math.min(1, 1 - clearance / PHYS.hoverBand));
-    vel.y += PHYS.hoverLift * depth * dt;
-    appliedForce.y += PHYS.hoverLift * depth;
-    vel.y -= vel.y * Math.min(1, 2 * Math.sqrt(PHYS.hoverLift / PHYS.hoverBand) * dt);
+    const liftEff = PHYS.hoverLift * vScale;   // matches scaled gravity so rest height holds
+    vel.y += liftEff * depth * dt;
+    appliedForce.y += liftEff * depth;
+    vel.y -= vel.y * Math.min(1, 2 * Math.sqrt(liftEff / PHYS.hoverBand) * dt);
     const f = Math.exp(-PHYS.groundFriction * depth * dt);
     vel.x *= f; vel.z *= f;
   }
