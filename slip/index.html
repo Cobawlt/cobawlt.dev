@@ -142,7 +142,8 @@ const PHYS = {
   dodgeImpulse: 22.0,          // Q/E dodge impulse magnitude (m/s along the sparrow's local side axis)
   gravity: 18,                 // Downward acceleration (world units/sec²)
   upThrust: 40.0,              // Space key upward thrust (keeps the 22 m/s^2 climb rate)
-  horizAccel: 42.0,            // WASD horizontal acceleration (when destabilizers OFF)
+  horizAccel: 42.0,            // WASD horizontal acceleration (when destabilizers OFF, near the ground)
+  airMoveScale: 0.15,          // WASD accel multiplier once airborne (so it barely fights a slipstream line)
   airDrag: 10.0,               // Air resistance damping factor
   maxSpeed: 200.0,             // Speed limiter cap
   rollSpeed: Math.PI*2.8,          // Roll rate cap with destabilizers (504 deg/s), reached by spinning up
@@ -855,9 +856,13 @@ function animate(){
     if(input.moveL) horizAccelForce.add(camRight.clone().negate());
 
     if(horizAccelForce.lengthSq() > 0.0001){
+      // Airborne WASD is drastically weaker: fades from full near the roof to airMoveScale in the
+      // air over 2 units above groundAlignDist, so it does not fight the slipstream rotation
+      const airBlend = Math.max(0, Math.min(1, (clearanceNow - GROUND_ALIGN_DIST) / 2));
+      const moveAccel = HORIZONTAL_ACCEL * (1 - airBlend * (1 - PHYS.airMoveScale));
       horizAccelForce.normalize();
-      appliedForce.addScaledVector(horizAccelForce, HORIZONTAL_ACCEL);
-      horizAccelForce.multiplyScalar(HORIZONTAL_ACCEL * dt);
+      appliedForce.addScaledVector(horizAccelForce, moveAccel);
+      horizAccelForce.multiplyScalar(moveAccel * dt);
       vel.add(horizAccelForce);
     }
   } else {
