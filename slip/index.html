@@ -151,8 +151,9 @@ const PHYS = {
   camToSparrowSlerp: 1.5,      // Sparrow aims to camera when free-cam active
   shiftGracePeriod: 0.15,      // Grace period in seconds before destabilizers turn off
   angVelDecay: 1.5,            // 1/s: coast-down of rotation when destabilizers are off (~0.67 s time constant)
-  tiltStart: 0.30,             // fraction of full spin rate applied on the press frame
-  tiltRamp: 0.40,              // seconds of hold to reach full spin rate
+  tiltStart: 0.12,             // fraction of full spin rate applied on the press frame
+  tiltRamp: 0.75,              // seconds of hold to reach full spin rate
+  tiltCurve: 2.0,              // ease-in exponent on the hold ramp (2 = quadratic: short taps give fine control)
   groundFriction: 1.6,         // 1/s: repulsor drag, scaled by how deep the craft sits in the hover band
   hoverBand: 1.0,              // units: ground-effect repulsor reach above the roof
   hoverLift: 26.0,             // units/s^2: max repulsor lift at zero clearance (must exceed gravity; rest hover = hoverBand*(1-g/hoverLift) ~ 0.3)
@@ -806,7 +807,7 @@ function animate(){
       if(input.tiltF) tiltHold.tiltF += dt; else tiltHold.tiltF = 0;
       if(input.tiltB) tiltHold.tiltB += dt; else tiltHold.tiltB = 0;
       const hold = Math.max(tiltHold.tiltF, tiltHold.tiltB);
-      const accel = PHYS.tiltStart + (1 - PHYS.tiltStart) * Math.min(hold / PHYS.tiltRamp, 1);
+      const accel = PHYS.tiltStart + (1 - PHYS.tiltStart) * Math.pow(Math.min(hold / PHYS.tiltRamp, 1), PHYS.tiltCurve);
       angularVelocityX = pitchInput * PITCH_SPEED * accel;
     } else {
       tiltHold.tiltF = tiltHold.tiltB = 0;
@@ -816,7 +817,7 @@ function animate(){
       if(input.tiltL) tiltHold.tiltL += dt; else tiltHold.tiltL = 0;
       if(input.tiltR) tiltHold.tiltR += dt; else tiltHold.tiltR = 0;
       const hold = Math.max(tiltHold.tiltL, tiltHold.tiltR);
-      const accel = PHYS.tiltStart + (1 - PHYS.tiltStart) * Math.min(hold / PHYS.tiltRamp, 1);
+      const accel = PHYS.tiltStart + (1 - PHYS.tiltStart) * Math.pow(Math.min(hold / PHYS.tiltRamp, 1), PHYS.tiltCurve);
       angularVelocityZ = rollInput * ROLL_SPEED * accel;
     } else {
       tiltHold.tiltL = tiltHold.tiltR = 0;
