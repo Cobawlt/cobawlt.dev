@@ -156,7 +156,7 @@ const PHYS = {
   sideAlignSpeed: 0.0006,        // Side-facing alignment slerp factor (when moving)
   sideAlignMinSpeed: 0.5,      // Min speed to trigger side-facing alignment
   camToSparrowSlerp: 1.5,      // Sparrow aims to camera when free-cam active
-  shiftGracePeriod: 0.15,      // Grace period in seconds before destabilizers turn off
+  shiftGracePeriod: 0.05,      // Grace window (s) after Shift release before destabilizers cut out
   angVelDecay: 1.0,            // 1/s: spin coast-down after destabilizers release (taps keep a rotation alive)
   tiltSpool: 5.0,              // 1/s: spin-up rate toward PITCH_SPEED/ROLL_SPEED while destabilizers are held
   groundFriction: 1.6,         // 1/s: repulsor drag, scaled by how deep the craft sits in the hover band
