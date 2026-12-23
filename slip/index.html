@@ -38,8 +38,6 @@
       <span id="vfpsVal" style="min-width:28px;text-align:right">60</span>
     </div>
     <div id="vfpsNote" style="color:#052a3a;margin-top:2px">gravity x1.00 (ref 60 fps)</div>
-    <div style="margin-top:6px">Slipstream style: <button id="styleOld" class="debug-btn" type="button">Old</button> <button id="styleNew" class="debug-btn on" type="button">New</button></div>
-    <div id="styleNote" style="color:#052a3a;margin-top:2px"></div>
   </div>
 
   <div class="param"><input id="boostRange" type="range" value="60"></div>
@@ -147,8 +145,8 @@ const PHYS = {
   horizAccel: 42.0,            // WASD horizontal acceleration (when destabilizers OFF)
   airDrag: 10.0,               // Air resistance damping factor
   maxSpeed: 200.0,             // Speed limiter cap
-  rollSpeed: Math.PI*1.8,          // Roll rate with destabilizers (324 deg/s; 180 deg in 0.56 s)
-  pitchSpeed: Math.PI*1.8,         // Pitch rate with destabilizers; constant, no spool-up or coast
+  rollSpeed: Math.PI*3.0,          // Roll rate cap with destabilizers (540 deg/s), reached by spinning up
+  pitchSpeed: Math.PI*3.0,         // Pitch rate cap with destabilizers (540 deg/s)
   mouseSens: 0.0022,           // Pointer lock mouse sensitivity
   groundAlignDist: 1.2,        // Clearance below which the sparrow levels toward the roof
   groundAlignSlerp: 0.1,      // Ground alignment slerp factor per frame
@@ -159,7 +157,8 @@ const PHYS = {
   sideAlignMinSpeed: 0.5,      // Min speed to trigger side-facing alignment
   camToSparrowSlerp: 1.5,      // Sparrow aims to camera when free-cam active
   shiftGracePeriod: 0.15,      // Grace period in seconds before destabilizers turn off
-  angVelDecay: 1.5,            // 1/s: coast-down of rotation when destabilizers are off (~0.67 s time constant)
+  angVelDecay: 1.0,            // 1/s: spin coast-down after destabilizers release (taps keep a rotation alive)
+  tiltSpool: 5.0,              // 1/s: spin-up rate toward PITCH_SPEED/ROLL_SPEED while destabilizers are held
   groundFriction: 1.6,         // 1/s: repulsor drag, scaled by how deep the craft sits in the hover band
   hoverBand: 1.0,              // units: ground-effect repulsor reach above the roof
   hoverLift: 26.0,             // units/s^2: max repulsor lift at zero clearance (must exceed gravity; rest hover = hoverBand*(1-g/hoverLift) ~ 0.3)
@@ -168,14 +167,6 @@ const PHYS = {
 
 };
 
-// D2 slipstream styles: practice presets for the current patch vs the pre-SRL feel.
-// Values are defaults: the current-patch numbers come from community reports (infinite dodges,
-// faster turn speeds), old-style values are the pre-SRL assumptions; edit here when measured.
-const SLIP_STYLES = {
-  new: { label: 'New (current D2)', groundAlignRate: 2.0 },
-  old: { label: 'Old (pre-SRL)',    groundAlignRate: 1.0 }
-};
-let slipStyle = 'new';
 // Virtual FPS: D2 sparrow gravity is framerate-dependent (lower fps = less gravity).
 // Gravity and hover lift scale by virtualFps / 60; everything else is dt based and fps independent.
 const VFPS_REF = 60;
@@ -432,8 +423,7 @@ const keyUpMap = {
 // Reset all tilt inputs (used when destabilizers released)
 function resetTiltInputs(){
   input.tiltF = input.tiltB = input.tiltL = input.tiltR = false;
-  // D2 destabilizers stop the instant they are released: no spin coast after Shift up
-  angularVelocityX = 0; angularVelocityZ = 0;
+  // Spin is left alone on release: it coasts down via angVelDecay, so momentum carries into the dodge
 }
 
 // Wire up keyboard listeners
@@ -572,27 +562,13 @@ if(yawSpeedRange) yawSpeedRange.addEventListener('input', ()=> updateYawSpeed(ya
 const vfpsRange = document.getElementById('vfpsRange');
 const vfpsVal = document.getElementById('vfpsVal');
 const vfpsNote = document.getElementById('vfpsNote');
-const styleNote = document.getElementById('styleNote');
-const styleOld = document.getElementById('styleOld');
-const styleNew = document.getElementById('styleNew');
 function applyVirtualFps(v){
   virtualFps = Math.max(30, Math.min(200, Number(v) || 60));
   if(vfpsVal) vfpsVal.textContent = String(virtualFps);
   if(vfpsNote) vfpsNote.textContent = 'gravity x' + (virtualFps / VFPS_REF).toFixed(2) + ' (ref 60 fps)';
 }
-function applyStyle(name){
-  const st = SLIP_STYLES[name] || SLIP_STYLES.new;
-  slipStyle = SLIP_STYLES[name] ? name : 'new';
-  PHYS.groundAlignRate = st.groundAlignRate;
-  if(styleOld) styleOld.classList.toggle('on', slipStyle === 'old');
-  if(styleNew) styleNew.classList.toggle('on', slipStyle === 'new');
-  if(styleNote) styleNote.textContent = 'air turn ' + st.groundAlignRate.toFixed(2) + '/s';
-}
 if(vfpsRange) vfpsRange.addEventListener('input', ()=> applyVirtualFps(vfpsRange.value));
-if(styleOld) styleOld.addEventListener('click', ()=> applyStyle('old'));
-if(styleNew) styleNew.addEventListener('click', ()=> applyStyle('new'));
 applyVirtualFps(60);
-applyStyle('new');
 
 // ============================================================================
 // MAIN ANIMATION LOOP
@@ -840,10 +816,18 @@ function animate(){
     if(input.tiltL) rollInput += 1;   // A = roll left
     if(input.tiltR) rollInput -= 1;   // D = roll right
 
-    // D2 destabilizers are a direct rate control: constant spin while the key is held, stops dead
-    // on release (no spool-up, no coast). Tap length sets the angle.
-    angularVelocityX = pitchInput * PITCH_SPEED;
-    angularVelocityZ = rollInput * ROLL_SPEED;
+    // D2 destabilizers spin the craft up toward the max rate while held, and the spin coasts down
+    // when released, so a tap between dodges keeps the rotation going (reference clip: ~0.25 s taps
+    // sustain ~320 deg/s per axis, i.e. a full S+A cone rotation every ~0.8 s).
+    if(destabilizers){
+      const spool = 1 - Math.exp(-PHYS.tiltSpool * dt);
+      angularVelocityX += (pitchInput * PITCH_SPEED - angularVelocityX) * spool;
+      angularVelocityZ += (rollInput * ROLL_SPEED - angularVelocityZ) * spool;
+    } else {
+      // release grace window: keys no longer drive the spin, coast instead of holding target 0
+      angularVelocityX *= angDamp;
+      angularVelocityZ *= angDamp;
+    }
   }
 
   // ========== PHYSICS: Forces and velocity update ==========
